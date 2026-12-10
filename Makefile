@@ -317,9 +317,9 @@ remote-native-e2e: check-deployment-policy
 	  fi; \
 	  docker run --rm --user \"\$$OCLOB_UID:\$$OCLOB_GID\" --mount type=bind,src=\"\$$runtime\",dst=/runtime \"\$$OCLOB_CLUSTER_IMAGE\" oclob-lab-provision --out /runtime/cluster --deployment-id '$(OCLOB_DEPLOYMENT_ID)' --pqc-mode '$(OCLOB_PQC_MODE)'; \
 	  \$$compose config --quiet; \
-	  \$$compose up -d --wait --wait-timeout 180 node-0 node-1 node-2 node-3 node-4 node-5 node-6; \
+	  timeout 180 \$$compose up -d --wait node-0 node-1 node-2 node-3 node-4 node-5 node-6; \
 	  \$$compose run --rm native-bootstrap; \
-	  \$$compose up -d --wait --wait-timeout 600 defmi; \
+	  timeout 600 \$$compose up -d --wait defmi; \
 	  defmi_container=\$$(\$$compose ps -q defmi); [ -n \"\$$defmi_container\" ]; \
 	  \$$compose up -d --wait maker-api taker-api; \
 	  if [ '$(NATIVE_MARKET)' = 1 ]; then \
@@ -374,7 +374,7 @@ remote-native-e2e: check-deployment-policy
 	    \$$compose up -d maker-worker; \
 	    \$$compose run --rm maker oclob-corporate-worker --wait-reconciled native-expiry-absent-001 > \"\$$runtime/handoff/expiry-absent.json\"; \
 	    \$$compose stop maker-worker; \
-	    \$$compose up -d --wait --wait-timeout 180 \$$nodes; \
+	    timeout 180 \$$compose up -d --wait \$$nodes; \
 	    \$$compose run --rm -e OCLOB_NATIVE_ENQUEUE=1 -e OCLOB_CORPORATE_REQUEST_ID=native-expiry-release-002 -e OCLOB_CORPORATE_ORDER_FILE=/corporate/queued-expiry-order.json maker; \
 	    stopped=0; timeout 240 \$$compose run --rm -e OCLOB_NATIVE_RECOVERY_TEST_STOP=after-reserve-before-journal maker oclob-corporate-worker || stopped=\$$?; \
 	    [ \"\$$stopped\" = 75 ] || { echo 'expiry trial did not stop after real reserve' >&2; exit 1; }; \
@@ -389,7 +389,7 @@ remote-native-e2e: check-deployment-policy
 	    \$$compose run --rm maker oclob-corporate-worker --wait-reconciled native-expiry-release-002; \
 	    \$$compose run --rm maker oclob-corporate-worker --status > \"\$$runtime/handoff/expiry-after-restart.json\"; \
 	    \$$compose run --rm -e OCLOB_NATIVE_RECOVER_WALLET=1 -e OCLOB_NATIVE_WALLET_ACCEPTANCE=queued-expiry maker oclob-edge-submit --cluster /public/cluster.json --identity /identity/client.json --handoff /handoff/queued-expiry-recovery.json --settlement-handoff /handoff/unused.json --scenario maker; \
-	    \$$compose up -d --wait --wait-timeout 180 \$$nodes; \
+	    timeout 180 \$$compose up -d --wait \$$nodes; \
 	    \$$compose run --rm -e OCLOB_CORPORATE_REQUEST_ID=native-expiry-next-003 -e OCLOB_CORPORATE_ORDER_FILE=/corporate/queued-expiry-reuse.json maker oclob-edge-submit --cluster /public/cluster.json --identity /identity/client.json --handoff /handoff/queued-expiry-next.json --settlement-handoff /handoff/queued-expiry-next-authority.json --scenario maker; \
 	    \$$compose run --rm native-coordinator; \
 	  else \
@@ -406,7 +406,7 @@ remote-native-e2e: check-deployment-policy
 	    wait \$$large_pid; wait \$$other_pid; \
 	    \$$compose run --rm maker oclob-corporate-worker --preparation-status > \"\$$runtime/handoff/deferred-before.json\"; \
 	    docker unpause \$$defmi_container; \
-	    \$$compose up -d --wait --wait-timeout 180 \$$nodes; \
+	    timeout 180 \$$compose up -d --wait \$$nodes; \
 	    \$$compose up -d maker-worker; \
 	    \$$compose run --rm maker oclob-corporate-worker --wait-admitted native-maker-001; \
 	    \$$compose run --rm maker oclob-corporate-worker --wait-admitted native-maker-002; \
@@ -421,7 +421,7 @@ remote-native-e2e: check-deployment-policy
 	    \$$compose stop node-6; \
 	    \$$compose run --rm maker oclob-corporate-worker --once > \"\$$runtime/handoff/worker-waiting.json\"; \
 	    \$$compose run --rm maker oclob-corporate-worker --status > \"\$$runtime/handoff/worker-queued.json\"; \
-	    \$$compose up -d --wait --wait-timeout 180 node-6; \
+	    timeout 180 \$$compose up -d --wait node-6; \
 	    stopped=0; timeout 180 \$$compose run --rm -e OCLOB_NATIVE_RECOVERY_TEST_STOP=after-reserve-before-journal maker oclob-corporate-worker > \"\$$runtime/handoff/worker-reserve-stop.jsonl\" || stopped=\$$?; \
 	    [ \"\$$stopped\" = 75 ] || { echo 'worker did not stop after actual reserve' >&2; exit 1; }; \
 	    stopped=0; timeout 180 \$$compose run --rm -e OCLOB_NATIVE_RECOVERY_TEST_STOP=after-node-admission-before-journal maker oclob-corporate-worker > \"\$$runtime/handoff/worker-admission-stop.jsonl\" || stopped=\$$?; \
@@ -442,7 +442,7 @@ remote-native-e2e: check-deployment-policy
 	    \$$compose stop node-6; \
 	    partial=0; \$$compose run --rm maker || partial=\$$?; \
 	    [ \"\$$partial\" != 0 ] || { echo 'partial delivery unexpectedly succeeded without node-6' >&2; exit 1; }; \
-	    \$$compose up -d --wait --wait-timeout 180 node-6; \
+	    timeout 180 \$$compose up -d --wait node-6; \
 	    stopped=0; \$$compose run --rm -e OCLOB_NATIVE_RECOVERY_TEST_STOP=after-node-admission-before-journal maker || stopped=\$$?; \
 	    [ \"\$$stopped\" = 75 ] || { echo 'expected stop after node admission was not observed' >&2; exit 1; }; \
 	  fi; \
@@ -474,7 +474,7 @@ remote-native-e2e: check-deployment-policy
 	      for repeat in 1 2; do \$$compose run --rm -e OCLOB_NATIVE_RECOVER_WALLET=1 -e OCLOB_NATIVE_WALLET_ACCEPTANCE=expiry-final maker oclob-edge-submit --cluster /public/cluster.json --identity /identity/client.json --handoff /handoff/maker-expiry-final.json --settlement-handoff /handoff/unused.json --scenario maker; done; \
 	      \$$compose run --rm -e OCLOB_NATIVE_LIFECYCLE_PHASE=checkpoint native-coordinator; \
 	      \$$compose restart node-0 node-1 node-2 node-3 node-4 node-5 node-6; \
-	      \$$compose up -d --wait --wait-timeout 180 node-0 node-1 node-2 node-3 node-4 node-5 node-6; \
+	      timeout 180 \$$compose up -d --wait node-0 node-1 node-2 node-3 node-4 node-5 node-6; \
 	      \$$compose run --rm -e OCLOB_NATIVE_LIFECYCLE_PHASE=final native-coordinator; \
 	    fi; \
 	  else \
