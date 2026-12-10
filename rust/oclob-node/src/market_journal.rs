@@ -1,6 +1,7 @@
 //! Resident market progress uses the pinned crash-atomic encrypted outbox.
 //! No participant signing key, credential or plaintext order belongs here.
 
+use crate::executor::RoundPlan;
 use crate::market_network::{MarketIngress, MarketLifecycleIngress, MarketServiceConfig};
 use crate::network::ClusterPublicConfig;
 use defmi::application_settlement::ApplicationReleaseReason;
@@ -35,10 +36,17 @@ pub struct MarketCompletedRound {
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct MarketLifecycleRecord {
+    #[serde(deserialize_with = "read_local_lifecycle")]
     pub ingress: MarketLifecycleIngress,
     /// Results are appended after each node independently confirms the
     /// accepted release. A partial vector means received, not retired.
     pub finalities: Vec<crate::native_lifecycle::LifecycleFinality>,
+}
+
+fn read_local_lifecycle<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<MarketLifecycleIngress, D::Error> {
+    Ok(crate::market_network::LocalLifecycleReceipt::deserialize(deserializer)?.input)
 }
 
 impl MarketLifecycleRecord {
@@ -51,20 +59,17 @@ impl MarketLifecycleRecord {
         }
         let first = &self.finalities[0];
         let command = self.ingress.command.digest()?;
-        let release = &self.ingress.confirmation.authorization.release;
-        let released_sequence = release
-            .sequence
-            .checked_add(1)
-            .ok_or("release sequence overflow")?;
         if self.finalities.iter().any(|f| f != first)
             || first.command != command
             || first.target != self.ingress.command.target
-            || first.transaction_id != self.ingress.confirmation.transaction_id
-            || first.statement != release.signing_message()?
-            || first.before_root != release.before_root
+            || first.transaction_id.is_empty()
+            || first.block_id.is_empty()
+            || first.height == 0
+            || first.statement == [0; 32]
+            || first.before_root == [0; 32]
             || first.after_root == [0; 32]
             || first.after_root == first.before_root
-            || first.released_sequence != released_sequence
+            || first.released_sequence == 0
         {
             return Err("market lifecycle node finalities do not bind the exact release".into());
         }
@@ -150,6 +155,27 @@ impl MarketJournal {
             false,
         )
     }
+    fn lock_ordering(&self) -> Result<File, String> {
+        crate::corporate_dispatch::acquire_corporate_lock(
+            &self.path.with_extension("ordering.lock"),
+            true,
+        )
+    }
+
+    pub fn save_plan(&self, plan: &RoundPlan) -> Result<RoundPlan, String> {
+        let _lock = self.lock_ordering()?;
+        let key = format!("plan:{}", plan.arriving.hex());
+        if let Some(saved) = self.get(&key)? {
+            return Ok(saved);
+        }
+        if self.next_lifecycle()?.is_some() {
+            return Err("an earlier lifecycle release is awaiting node confirmation".into());
+        }
+        let now = crate::market_runtime::now()?;
+        plan.verify(now).map_err(err)?;
+        self.require_next_certificate(&plan.ordering_certificate)?;
+        self.put(&key, plan, now, u64::MAX)
+    }
     pub fn put<T: Serialize + DeserializeOwned>(
         &self,
         id: &str,
@@ -223,6 +249,7 @@ impl MarketJournal {
         cluster: &ClusterPublicConfig,
         now: u64,
     ) -> Result<u64, String> {
+        let _lock = self.lock_ordering()?;
         let command_digest = input.command.digest()?;
         let id = format!("lifecycle:{}", hex::encode(command_digest));
         let digest = input.digest()?;
@@ -250,32 +277,8 @@ impl MarketJournal {
         input
             .command
             .verify(&ingress.receipt.manifest, input.command.issued_at)?;
-        if input.version != 1
+        if input.version != 2
             || input.command.market_id != cluster.market_id
-            || input.confirmation.authorization.command != command_digest
-            || input.confirmation.authorization.release.operation_id != command_digest
-            || input.confirmation.authorization.release.reason != input.command.reason
-            || input.confirmation.authorization.release.hold_id
-                != input
-                    .confirmation
-                    .authorization
-                    .authority
-                    .permit
-                    .reservation_id
-            || input
-                .confirmation
-                .authorization
-                .authority
-                .permit
-                .order_commitment
-                != input.command.target.0
-            || input
-                .confirmation
-                .authorization
-                .authority
-                .admission
-                .order_commitment
-                != input.command.target.0
             || input.certificate.market_id != input.command.market_id
             || input.certificate.commitment.0 != command_digest
             || input.certificate.expires_at < input.command.issued_at
@@ -306,23 +309,17 @@ impl MarketJournal {
                 input.certificate.expires_at,
             )
             .map_err(err)?;
-        if let Some(head) = self.ordering_head()? {
-            if input.certificate.sequence
-                != head
-                    .sequence
-                    .checked_add(1)
-                    .ok_or("market certificate sequence exhausted")?
-                || input.certificate.previous_certificate != head.digest()
-            {
-                return Err(
-                    "lifecycle certificate does not extend the durable market ordering head".into(),
-                );
+        if let Some(pending) = self.next()? {
+            let key = pending.receipt.commitment().hex();
+            if let Some(votes) = self.get::<OrderCertificate>(&format!("certificate:{key}"))? {
+                if self.get::<RoundPlan>(&format!("plan:{key}"))?.is_none()
+                    && !is_expiry_of_unplanned_order(&votes, &input.command, &input.certificate)
+                {
+                    return Err("an order already holds the next vote until its own expiry".into());
+                }
             }
-        } else if input.certificate.sequence != 1
-            || input.certificate.previous_certificate != [0; 32]
-        {
-            return Err("first lifecycle certificate is not at the market genesis".into());
         }
+        self.require_next_certificate(&input.certificate)?;
         let record = MarketLifecycleRecord {
             ingress: input.clone(),
             finalities: Vec::new(),
@@ -373,14 +370,16 @@ impl MarketJournal {
             .lifecycle_records()?
             .into_iter()
             .find(|(key, _)| key == id)
-            .map(|(_, current)| current.finalities.len())
+            .map(|(_, current)| current.finalities)
             .ok_or("market lifecycle disappeared")?;
         let command = record.ingress.command.digest()?;
         if party_index >= 7
-            || party_index > finalized
+            || party_index > finalized.len()
             || finality.command != command
             || finality.target != record.ingress.command.target
-            || finality.transaction_id != record.ingress.confirmation.transaction_id
+            || finalized
+                .first()
+                .is_some_and(|expected| expected != finality)
         {
             return Err("node lifecycle finality differs from the admitted release".into());
         }
@@ -399,6 +398,22 @@ impl MarketJournal {
         Ok(())
     }
 
+    fn require_next_certificate(&self, certificate: &OrderCertificate) -> Result<(), String> {
+        let (sequence, parent) = match self.ordering_head()? {
+            Some(head) => (
+                head.sequence
+                    .checked_add(1)
+                    .ok_or("market certificate sequence exhausted")?,
+                head.digest(),
+            ),
+            None => (1, [0; 32]),
+        };
+        if certificate.sequence != sequence || certificate.previous_certificate != parent {
+            return Err("certificate does not extend the durable market ordering head".into());
+        }
+        Ok(())
+    }
+
     pub fn ordering_head(&self) -> Result<Option<OrderCertificate>, String> {
         let mut certificates = self
             .completed()?
@@ -406,10 +421,14 @@ impl MarketJournal {
             .map(|r| r.certificate)
             .collect::<Vec<_>>();
         for entry in self.outbox.summaries()? {
-            if entry.request_id.starts_with("certificate:") {
-                if let Some(cert) = self.get::<OrderCertificate>(&entry.request_id)? {
-                    certificates.push(cert);
-                }
+            if entry.request_id.starts_with("plan:") {
+                // Nodes advance their ordering head on Execute, after the
+                // coordinator durably saves the signed plan. Collecting votes
+                // alone does not advance any node, even if quorum was reached.
+                let plan: RoundPlan = self
+                    .get(&entry.request_id)?
+                    .ok_or("market plan disappeared")?;
+                certificates.push(plan.ordering_certificate);
             } else if is_lifecycle_receipt_id(&entry.request_id) {
                 let record: MarketLifecycleRecord = self
                     .get(&entry.request_id)?
@@ -542,6 +561,58 @@ impl MarketJournal {
                     .ok_or("market completion disappeared".into())
             })
             .collect()
+    }
+}
+fn is_expiry_of_unplanned_order(
+    votes: &OrderCertificate,
+    command: &crate::native_lifecycle::LifecycleCommand,
+    expiry: &OrderCertificate,
+) -> bool {
+    command.reason == ApplicationReleaseReason::Expired
+        && command.target == votes.commitment
+        && command.issued_at > votes.expires_at
+        && expiry.sequence == votes.sequence
+        && expiry.previous_certificate == votes.previous_certificate
+}
+
+#[cfg(test)]
+mod unplanned_order_tests {
+    use super::*;
+    use crate::native_lifecycle::LifecycleCommand;
+    #[test]
+    fn only_the_expired_reservation_can_replace_its_unissued_plan() {
+        let votes = OrderCertificate {
+            market_id: "market".into(),
+            sequence: 10,
+            commitment: OrderCommitment([1; 32]),
+            previous_certificate: [2; 32],
+            expires_at: 100,
+            votes: vec![],
+        };
+        let mut command = LifecycleCommand {
+            version: 2,
+            market_id: votes.market_id.clone(),
+            target: votes.commitment,
+            reason: ApplicationReleaseReason::Expired,
+            issued_at: 101,
+            expires_at: 200,
+            nonce: [0; 32],
+            signature: vec![],
+        };
+        let mut expiry = OrderCertificate {
+            commitment: OrderCommitment(command.digest().unwrap()),
+            expires_at: 200,
+            ..votes.clone()
+        };
+        assert!(is_expiry_of_unplanned_order(&votes, &command, &expiry));
+        command.issued_at = 100;
+        assert!(!is_expiry_of_unplanned_order(&votes, &command, &expiry));
+        command.issued_at = 101;
+        command.target = OrderCommitment([3; 32]);
+        assert!(!is_expiry_of_unplanned_order(&votes, &command, &expiry));
+        command.target = votes.commitment;
+        expiry.sequence += 1;
+        assert!(!is_expiry_of_unplanned_order(&votes, &command, &expiry));
     }
 }
 fn err(e: impl std::fmt::Display) -> String {

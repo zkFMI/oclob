@@ -14,7 +14,7 @@ use oclob_node::corporate_journal::{
     NativeCorporateJournal, StoredCorporateDelivery, StoredCorporateIntent,
 };
 use oclob_node::edge_client::{EdgeAdmissionReceipt, EdgeDistributor};
-use oclob_node::market_network::{MarketLifecycleIngress, MarketServiceConfig};
+use oclob_node::market_network::MarketServiceConfig;
 use oclob_node::network::{
     ClientIdentityConfig, ClusterPublicConfig, client_tls_context, load_secret_32,
 };
@@ -542,44 +542,49 @@ fn publish_market_lifecycle(
         "this order was not durably handed to the market; standalone releases need no market delivery",
     )?;
 
-    let saved: Option<MarketLifecycleIngress> =
+    use oclob_node::market_network::LocalLifecycleReceipt;
+    let saved: Option<LocalLifecycleReceipt> =
         journal.stage(request_id, "market-lifecycle-input")?;
     let supplied = std::env::var_os("OCLOB_NATIVE_LIFECYCLE_FILE").map(PathBuf::from);
-    let input: MarketLifecycleIngress = if let Some(path) = supplied {
+    let input = if let Some(path) = supplied {
         let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-        if metadata.permissions().mode() & 0o077 != 0 || metadata.len() > MAX_FILE_BYTES {
+        if !metadata.is_file()
+            || metadata.permissions().mode() & 0o022 != 0
+            || metadata.len() > MAX_FILE_BYTES
+        {
             return Err(
-                "lifecycle receipt file must be owner-only and within the size bound".into(),
+                "lifecycle receipt must be a regular file within the size bound and writable only by the owner".into(),
             );
         }
-        let candidate: MarketLifecycleIngress = read_json(&path)?;
+        let candidate: LocalLifecycleReceipt = if metadata.permissions().mode() & 0o077 == 0 {
+            read_json(&path)?
+        } else {
+            LocalLifecycleReceipt {
+                input: read_json(&path)?,
+                legacy_digest: None,
+            }
+        };
         if let Some(previous) = &saved {
-            if previous.digest()? != candidate.digest()? {
+            if previous.input.digest()? != candidate.input.digest()? {
                 return Err("market lifecycle retry differs from the saved first receipt".into());
             }
         }
-        candidate
+        candidate.input
     } else {
-        saved.ok_or("market lifecycle receipt is absent; set OCLOB_NATIVE_LIFECYCLE_FILE")?
+        saved
+            .as_ref()
+            .ok_or("market lifecycle receipt is absent; set OCLOB_NATIVE_LIFECYCLE_FILE")?
+            .input
+            .clone()
     };
     input
         .command
         .verify(&receipt.manifest, input.command.issued_at)?;
-    let command = input.command.digest()?;
-    if input.command.target != receipt.commitment()
+    if input.version != 2
+        || input.command.target != receipt.commitment()
         || input.command.market_id != cluster.market_id
         || input.certificate.market_id != cluster.market_id
-        || input.certificate.commitment.0 != command
-        || input.confirmation.authorization.command != command
-        || input.confirmation.authorization.release.operation_id != command
-        || input
-            .confirmation
-            .authorization
-            .authority
-            .permit
-            .order_commitment
-            != receipt.commitment().0
-        || input.confirmation.authorization.release.reason != input.command.reason
+        || input.certificate.commitment.0 != input.command.digest()?
     {
         return Err("market lifecycle receipt differs from the original admitted order".into());
     }
@@ -599,7 +604,10 @@ fn publish_market_lifecycle(
     let acknowledged: Option<([u8; 32], [u8; 32])> =
         journal.stage(request_id, "market-lifecycle")?;
     if let Some(saved_ack) = acknowledged {
-        if saved_ack != (endpoint_digest, digest) {
+        if saved_ack.0 != endpoint_digest
+            || (saved_ack.1 != digest
+                && saved.as_ref().and_then(|r| r.legacy_digest) != Some(saved_ack.1))
+        {
             return Err("market lifecycle acknowledgement differs from the saved receipt".into());
         }
         println!(
@@ -608,8 +616,12 @@ fn publish_market_lifecycle(
         );
         return Ok(());
     }
-    let saved = journal.save_stage(request_id, "market-lifecycle-input", &input, &intent)?;
-    if saved.digest()? != digest {
+    if saved.is_none()
+        && journal
+            .save_stage(request_id, "market-lifecycle-input", &input, &intent)?
+            .digest()?
+            != digest
+    {
         return Err("market lifecycle first-seen receipt changed".into());
     }
     oclob_node::market_network::submit_lifecycle(&market.endpoint, identity, &input)?;

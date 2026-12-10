@@ -7,9 +7,7 @@ use crate::network::{ClusterNodePublic, ClusterPublicConfig, NodeAdmissionReceip
 use curve25519_dalek::scalar::Scalar;
 use oclob_core::application_crypto::SigningKey;
 use oclob_core::{SecretOrder, Side, TimeInForce};
-use oclob_edge::{
-    ClaimAuthorizationEndpoint, EdgeOrderBundle, NodeDecryptionKey, NodeEncryptionKey,
-};
+use oclob_edge::{ClaimAuthorizationEndpoint, EdgeOrderBundle, NodeDecryptionKey, NodeEncryptionKey};
 use std::fs;
 use std::path::PathBuf;
 use zkfmi_zk::pedersen::Pedersen;
@@ -170,6 +168,94 @@ pub(crate) fn fixture() -> (ClusterPublicConfig, MarketIngress, SigningKey) {
     )
 }
 struct Files(PathBuf);
+
+#[test]
+fn a_release_notice_carries_only_the_public_order_and_waits_for_all_seven_nodes() {
+    use crate::market_network::MarketLifecycleIngress;
+    use crate::native_lifecycle::{LifecycleCommand, LifecycleFinality};
+    use oclob_core::OrderCommitment;
+    use oclob_ordering::{OrderCertificate, OrderingNode};
+
+    let files = Files::new();
+    let (cluster, arrival, signer) = fixture();
+    let at = crate::market_runtime::now().unwrap();
+    let manifest = &arrival.receipt.manifest;
+    assert_ne!(manifest.commitment.0, manifest.source_order_commitment);
+    let command = LifecycleCommand::cancel(manifest, at, at + 10, [3; 32], &signer).unwrap();
+    let digest = command.digest().unwrap();
+    let votes = (0..7u16)
+        .map(|i| {
+            OrderingNode::new(i + 1, SigningKey::from_bytes(&[i as u8 + 51; 64]))
+                .unwrap()
+                .vote(
+                    &cluster.market_id,
+                    1,
+                    OrderCommitment(digest),
+                    [0; 32],
+                    at + 10,
+                    at,
+                )
+                .unwrap()
+        })
+        .collect();
+    let input = MarketLifecycleIngress {
+        version: 2,
+        command,
+        certificate: OrderCertificate {
+            market_id: cluster.market_id.clone(),
+            sequence: 1,
+            commitment: OrderCommitment(digest),
+            previous_certificate: [0; 32],
+            expires_at: at + 10,
+            votes,
+        },
+    };
+    let mut wire = serde_json::to_value(&input).unwrap();
+    let mut fields: Vec<_> = wire
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    assert_eq!(fields, ["certificate", "command", "version"]);
+    wire["confirmation"] = serde_json::json!({});
+    assert!(serde_json::from_value::<MarketLifecycleIngress>(wire).is_err());
+    let config = market_config(files.path(), &cluster);
+    let journal = MarketJournal::open(&files.path(), &[31; 32], &config, &cluster, true).unwrap();
+    journal.accept(&arrival, &cluster, at).unwrap();
+    journal.accept_lifecycle(&input, &cluster, at).unwrap();
+    let id = format!("lifecycle:{}", hex::encode(digest));
+    let receipt = LifecycleFinality {
+        command: digest,
+        target: manifest.commitment,
+        transaction_id: "unit-tx".into(),
+        block_id: "unit-block".into(),
+        height: 12,
+        statement: [1; 32],
+        before_root: [2; 32],
+        after_root: [3; 32],
+        released_sequence: 2,
+    };
+    for index in 0..6 {
+        journal
+            .save_lifecycle_finality(&id, index, &receipt, at)
+            .unwrap();
+    }
+    assert!(journal.next().unwrap().is_some());
+    let mut different = receipt.clone();
+    different.block_id = "other-block".into();
+    assert!(journal
+        .save_lifecycle_finality(&id, 6, &different, at)
+        .is_err());
+    journal
+        .save_lifecycle_finality(&id, 6, &receipt, at)
+        .unwrap();
+    drop(journal);
+    let journal = MarketJournal::open(&files.path(), &[31; 32], &config, &cluster, false).unwrap();
+    assert!(journal.next().unwrap().is_none());
+    assert!(journal.next_lifecycle().unwrap().is_none());
+}
 impl Files {
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
@@ -339,4 +425,118 @@ fn market_worker_lock_and_first_saved_signed_request_survive_reopen() {
     );
     drop(lock);
     assert!(second.acquire_worker().is_ok());
+}
+
+#[test]
+fn unplanned_votes_do_not_advance_the_head_or_run_over_a_full_legacy_book() {
+    use crate::market_journal::{MarketBookEntry, MarketCompletedRound};
+    use crate::market_runtime::NativeMarketRuntime;
+    use crate::network::ClientIdentityConfig;
+    use oclob_core::{MpcBatchResult, OrderCommitment};
+    use oclob_ordering::{OrderCertificate, OrderingNode};
+    use std::sync::Arc;
+
+    let files = Files::new();
+    let (cluster, arrival, _) = fixture();
+    let config = market_config(files.path(), &cluster);
+    let at = crate::market_runtime::now().unwrap();
+    let mut signers = (0..7u16)
+        .map(|i| OrderingNode::new(i + 1, SigningKey::from_bytes(&[i as u8 + 51; 64])).unwrap())
+        .collect::<Vec<_>>();
+    let mut parent = [0; 32];
+    let mut sequence = 0;
+    let mut certify = |commitment| {
+        sequence += 1;
+        let expires_at = arrival.receipt.manifest.retention_deadline;
+        let cert = OrderCertificate {
+            market_id: cluster.market_id.clone(),
+            sequence,
+            commitment,
+            previous_certificate: parent,
+            expires_at,
+            votes: signers
+                .iter_mut()
+                .map(|s| {
+                    s.vote(
+                        &cluster.market_id,
+                        sequence,
+                        commitment,
+                        parent,
+                        expires_at,
+                        at,
+                    )
+                    .unwrap()
+                })
+                .collect(),
+        };
+        parent = cert.digest();
+        cert
+    };
+    let journal = MarketJournal::open(&files.path(), &[31; 32], &config, &cluster, true).unwrap();
+    let mut book = Vec::new();
+    for n in 1..=oclob_core::MAX_MATCH_SLOTS as u8 + 1 {
+        let commitment = OrderCommitment([n; 32]);
+        book.push(MarketBookEntry {
+            commitment,
+            remaining: 1,
+        });
+        let done = MarketCompletedRound {
+            certificate: certify(commitment),
+            result: MpcBatchResult {
+                slots: vec![],
+                arriving_remaining: 1,
+                public_levels: None,
+            },
+            book: book.clone(),
+            transaction_id: None,
+            canonical_root: None,
+            finality_observations: 0,
+            public_snapshot: None,
+        };
+        journal
+            .put(&format!("done:{}", commitment.hex()), &done, at, u64::MAX)
+            .unwrap();
+    }
+    journal.accept(&arrival, &cluster, at).unwrap();
+    let votes = certify(arrival.receipt.commitment());
+    journal
+        .put(
+            &format!("certificate:{}", votes.commitment.hex()),
+            &votes,
+            at,
+            u64::MAX,
+        )
+        .unwrap();
+    drop(journal);
+    let journal =
+        Arc::new(MarketJournal::open(&files.path(), &[31; 32], &config, &cluster, false).unwrap());
+    assert_eq!(
+        journal.ordering_head().unwrap().unwrap().digest(),
+        votes.previous_certificate
+    );
+    let identity = ClientIdentityConfig {
+        version: 2,
+        tls_certificate: "unused".into(),
+        tls_private_key: "unused".into(),
+        tls_ca: "unused".into(),
+        application_signing_key: "unused".into(),
+    };
+    let runtime = NativeMarketRuntime {
+        cluster,
+        coordinator: identity.clone(),
+        settlement: identity,
+        config,
+        journal: journal.clone(),
+        committee: vec![],
+        issuer: vec![],
+    };
+    assert!(!runtime.pump().unwrap());
+    assert_eq!(
+        journal.active_book().unwrap().len(),
+        oclob_core::MAX_MATCH_SLOTS + 1
+    );
+    assert_eq!(
+        journal.next().unwrap().unwrap().receipt.commitment(),
+        arrival.receipt.commitment()
+    );
 }

@@ -72,12 +72,63 @@ pub struct MarketLifecycleIngress {
     pub version: u16,
     pub command: LifecycleCommand,
     pub certificate: OrderCertificate,
-    pub confirmation: NativeReleaseConfirmation,
 }
+/// Decode a participant's old private receipt only from its owner-only file or
+/// encrypted journal. The market wire type accepts just the public command and votes.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyLifecycleIngress {
+    version: u16,
+    command: LifecycleCommand,
+    certificate: OrderCertificate,
+    confirmation: NativeReleaseConfirmation,
+}
+
+pub struct LocalLifecycleReceipt {
+    pub input: MarketLifecycleIngress,
+    pub legacy_digest: Option<[u8; 32]>,
+}
+
+impl<'de> Deserialize<'de> for LocalLifecycleReceipt {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Public(MarketLifecycleIngress),
+            Legacy(Box<LegacyLifecycleIngress>),
+        }
+        match Stored::deserialize(deserializer)? {
+            Stored::Public(input) if input.version == 2 => Ok(Self {
+                input,
+                legacy_digest: None,
+            }),
+            Stored::Legacy(old) if old.version == 1 => {
+                let bytes = serde_json::to_vec(&old).map_err(serde::de::Error::custom)?;
+                let digest = Sha256::new()
+                    .chain_update(b"OCLOB:MARKET-LIFECYCLE-INGRESS:v1")
+                    .chain_update(bytes)
+                    .finalize()
+                    .into();
+                Ok(Self {
+                    input: MarketLifecycleIngress {
+                        version: 2,
+                        command: old.command,
+                        certificate: old.certificate,
+                    },
+                    legacy_digest: Some(digest),
+                })
+            }
+            _ => Err(serde::de::Error::custom(
+                "unsupported market lifecycle receipt version",
+            )),
+        }
+    }
+}
+
 impl MarketLifecycleIngress {
     pub fn digest(&self) -> Result<[u8; 32], String> {
         Ok(Sha256::new()
-            .chain_update(b"OCLOB:MARKET-LIFECYCLE-INGRESS:v1")
+            .chain_update(b"OCLOB:MARKET-LIFECYCLE-INGRESS:v2")
             .chain_update(serde_json::to_vec(self).map_err(err)?)
             .finalize()
             .into())

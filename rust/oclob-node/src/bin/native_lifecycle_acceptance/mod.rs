@@ -1,7 +1,7 @@
 //! Actual native lifecycle laboratory, reusing the resident protocol and VM.
 use super::*;
 use defmi::application_settlement::ApplicationNoteRelease;
-use oclob_node::market_network::{MarketLifecycleIngress, MarketServiceConfig};
+use oclob_node::market_network::MarketLifecycleIngress;
 use oclob_node::native_lifecycle::{
     LifecycleCommand, LifecycleFinality, NativeReleaseConfirmation, NativeReleaseRequest,
     certify_native_release, order_lifecycle,
@@ -323,6 +323,11 @@ pub(super) fn run(
         if record.statement != accepted.statement || record.target != receipt.commitment() {
             return Err("node observed another release".into());
         }
+        if rpc.lifecycle_finality(command.digest()?)?.as_ref() != Some(&record) {
+            return Err(
+                "coordinator could not read the node's exact stored public finality".into(),
+            );
+        }
         let status = rpc.status()?;
         let repeated = party.call(
             "confirm_oclob_native_release",
@@ -335,23 +340,17 @@ pub(super) fn run(
             return Err("node did not durably and idempotently terminate its order".into());
         }
     }
-    let market_delivery = if let Some(market_path) = std::env::var_os("OCLOB_MARKET_CONFIG") {
-        let market_path = market_path
-            .into_string()
-            .map_err(|_| "market config path is not valid UTF-8")?;
-        let market_config: MarketServiceConfig = read(&market_path)?;
-        market_config.require_deployment_policy(&cluster)?;
-        oclob_node::market_network::submit_lifecycle(
-            &market_config.endpoint,
-            &coordinator,
-            &MarketLifecycleIngress {
-                version: 1,
-                command: command.clone(),
-                certificate: certificate.clone(),
-                confirmation,
-            },
+    let market_delivery = if std::env::var_os("OCLOB_MARKET_CONFIG").is_some() {
+        let notice = MarketLifecycleIngress {
+            version: 2,
+            command: command.clone(),
+            certificate: certificate.clone(),
+        };
+        publish_result(
+            &serde_json::to_value(notice)?,
+            &format!("/handoff/native-{phase}-market-lifecycle.json"),
         )?;
-        "durable_market_acknowledged"
+        "ready_for_participant_delivery"
     } else {
         "standalone_order_release_only"
     };

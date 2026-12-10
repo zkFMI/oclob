@@ -8,9 +8,7 @@ use crate::executor::{NodeExecutionReceipt, PartyExecutor, RoundPlan};
 use crate::{NodeShareStore, NodeStoreStatus, PrivateStateFinality};
 use oclob_core::application_crypto::{Signature, Signer, SigningKey, VerifyingKey};
 use oclob_core::{Digest32, OrderCommitment};
-use oclob_edge::{
-    CapabilityKeyShare, EdgeOrderManifest, SealedCapabilityKeyShare, SealedPartyShare,
-};
+use oclob_edge::{CapabilityKeyShare, EdgeOrderManifest, SealedCapabilityKeyShare, SealedPartyShare};
 use oclob_ordering::OrderCertificate;
 use oclob_ordering::{vote_digest, CommitteePolicy, OrderVote};
 use openssl::pkey::{PKey, Private};
@@ -101,6 +99,9 @@ enum NodeRequest {
     StageLifecycle {
         command: crate::native_lifecycle::LifecycleCommand,
     },
+    ReadLifecycleFinality {
+        command: Digest32,
+    },
     ApplyLifecycle {
         certificate: OrderCertificate,
     },
@@ -111,6 +112,9 @@ enum NodeRequest {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 enum NodeResponse {
+    LifecycleFinality {
+        receipt: Option<crate::native_lifecycle::LifecycleFinality>,
+    },
     Ingested {
         receipt: Box<NodeAdmissionReceipt>,
     },
@@ -891,6 +895,21 @@ pub struct NodeRpcClient {
 }
 
 impl NodeRpcClient {
+    pub fn lifecycle_finality(
+        &self,
+        command: Digest32,
+    ) -> Result<Option<crate::native_lifecycle::LifecycleFinality>, NetworkError> {
+        match self.call(NodeRequest::ReadLifecycleFinality { command })? {
+            NodeResponse::LifecycleFinality { receipt }
+                if receipt.as_ref().is_none_or(|r| r.command == command) =>
+            {
+                Ok(receipt)
+            }
+            NodeResponse::Rejected { code } => Err(NetworkError::Remote(code)),
+            _ => Err(NetworkError::Protocol),
+        }
+    }
+
     pub fn stage_lifecycle(
         &self,
         command: crate::native_lifecycle::LifecycleCommand,
@@ -1375,6 +1394,16 @@ fn dispatch_checked(
                 .map_err(|_| NetworkError::Ordering)?;
             Ok(NodeResponse::LifecycleStaged { digest })
         }
+        NodeRequest::ReadLifecycleFinality { command } => {
+            require_role(principal, PeerRole::Coordinator)?;
+            let store = runtime.store.lock().map_err(|_| NetworkError::State)?;
+            let receipt = store
+                .lifecycle_entry(command)
+                .map_err(|_| NetworkError::Ordering)?
+                .finality
+                .clone();
+            Ok(NodeResponse::LifecycleFinality { receipt })
+        }
         NodeRequest::ApplyLifecycle { certificate } => {
             require_role(principal, PeerRole::Settlement)?;
             let _guard = runtime
@@ -1631,9 +1660,7 @@ impl NetworkError {
 mod tests {
     use super::*;
     use oclob_core::application_crypto::SigningKey;
-    use oclob_core::{
-        MpcBatchResult, MpcSlotResult, SecretOrder, Side, TimeInForce, MAX_MATCH_SLOTS,
-    };
+    use oclob_core::{MpcBatchResult, MpcSlotResult, SecretOrder, Side, TimeInForce, MAX_MATCH_SLOTS};
     use oclob_edge::{EdgeOrderBundle, NodeDecryptionKey, NodeEncryptionKey, MPC_PARTIES};
     use oclob_mpc::public_output_digest;
     use oclob_ordering::OrderingCommittee;
@@ -1868,9 +1895,7 @@ mod tests {
     #[test]
     fn market_transport_pins_peer_enforces_participant_and_saves_before_ack() {
         use crate::market_journal::MarketJournal;
-        use crate::market_network::{
-            receive_connection, submit, MarketEndpoint, MarketServiceConfig,
-        };
+        use crate::market_network::{receive_connection, submit, MarketEndpoint, MarketServiceConfig};
         let files = tls_files();
         let (cluster, input, _) = crate::market_tests::fixture();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -59,43 +59,29 @@ pub struct NativeMarketRuntime {
 }
 impl NativeMarketRuntime {
     pub fn pump(&self) -> Result<bool, String> {
-        let next_input = self.journal.next()?;
-        if let Some((id, lifecycle)) = self.journal.next_lifecycle()? {
-            let earlier_round_is_incomplete = if let Some(input) = &next_input {
-                let id = input.receipt.commitment().hex();
-                self.journal
-                    .get::<OrderCertificate>(&format!("certificate:{id}"))?
-                    .is_some()
-                    || self
-                        .journal
-                        .get::<RoundPlan>(&format!("plan:{id}"))?
-                        .is_some()
-            } else {
-                false
+        let lifecycle = self.journal.next_lifecycle()?;
+        let Some(input) = self.journal.next()? else {
+            return match lifecycle {
+                Some((id, record)) => self.confirm_lifecycle(&id, &record),
+                None => Ok(false),
             };
-            if !earlier_round_is_incomplete {
-                return self.confirm_lifecycle(&id, &lifecycle);
-            }
-        }
-        let Some(input) = next_input else {
-            return Ok(false);
         };
         let id = input.receipt.commitment().hex();
-        let book = self.journal.active_book()?;
-        // Intake is already durable and FIFO, but it happens after the order's
-        // external reservation.  Do not certify or start MPC for a fresh
-        // arrival while there is no resting slot.  Existing certificates and
-        // plans are recovery state: continue that exact round idempotently.
         let certificate_key = format!("certificate:{id}");
         let plan_key = format!("plan:{id}");
-        let saved_certificate: Option<OrderCertificate> = self.journal.get(&certificate_key)?;
         let saved_plan: Option<RoundPlan> = self.journal.get(&plan_key)?;
-        if book.len() >= oclob_core::MAX_MATCH_SLOTS
-            && saved_certificate.is_none()
-            && saved_plan.is_none()
-        {
+        if saved_plan.is_none() {
+            if let Some((key, record)) = lifecycle {
+                return self.confirm_lifecycle(&key, &record);
+            }
+        }
+        let book = self.journal.active_book()?;
+        // Only an issued plan could already have executed at a party. Quorum
+        // votes alone do not authorize running a round over a full legacy book.
+        if saved_plan.is_none() && book.len() >= oclob_core::MAX_MATCH_SLOTS {
             return Ok(false);
         }
+        let saved_certificate: Option<OrderCertificate> = self.journal.get(&certificate_key)?;
         let tls = client_tls_context(
             &self.coordinator.tls_certificate,
             &self.coordinator.tls_private_key,
@@ -149,8 +135,7 @@ impl NativeMarketRuntime {
                     &key,
                 )
                 .map_err(err)?;
-                self.journal
-                    .put(&format!("plan:{id}"), &plan, at, u64::MAX)?
+                self.journal.save_plan(&plan)?
             }
         };
         let execution: AgreedRoundExecution = match self.journal.get(&format!("execution:{id}"))? {
@@ -232,13 +217,13 @@ impl NativeMarketRuntime {
         id: &str,
         lifecycle: &crate::market_journal::MarketLifecycleRecord,
     ) -> Result<bool, String> {
-        let expected_finality = self.verify_lifecycle_transaction(lifecycle)?;
-        let tls = client_ssl_context(
+        let command = lifecycle.ingress.command.digest()?;
+        let tls = client_tls_context(
             &self.coordinator.tls_certificate,
             &self.coordinator.tls_private_key,
             &self.coordinator.tls_ca,
-        )?;
-        let confirmation = &lifecycle.ingress.confirmation;
+        )
+        .map_err(err)?;
         for (index, node) in self
             .cluster
             .nodes
@@ -246,51 +231,31 @@ impl NativeMarketRuntime {
             .enumerate()
             .skip(lifecycle.finalities.len())
         {
-            let mut party = ProofPartyTlsClient::new(
-                &node.host,
-                node.proof_port,
+            let rpc = crate::network::NodeRpcClient::new(
+                node.endpoint(),
                 tls.clone(),
-                &node.server_name,
                 Duration::from_secs(30),
-            );
-            let value = party.call(
-                "confirm_oclob_native_release",
-                serde_json::to_value(confirmation).map_err(err)?,
-            )?;
-            let finality: crate::native_lifecycle::LifecycleFinality =
-                serde_json::from_value(value).map_err(err)?;
+            )
+            .map_err(err)?;
+            let Some(finality) = rpc.lifecycle_finality(command).map_err(err)? else {
+                return Ok(false);
+            };
+            if finality.target != lifecycle.ingress.command.target {
+                return Err("node confirmed a different lifecycle target".into());
+            }
+            if index == 0 {
+                self.verify_lifecycle_transaction(&finality)?;
+            }
             self.journal
                 .save_lifecycle_finality(id, index, &finality, now()?)?;
-        }
-        // `get` returns the immutable receipt; finality receipts are separate
-        // first-seen journal records, so reload the aggregate view.
-        let aggregate = self
-            .journal
-            .lifecycle_records()?
-            .into_iter()
-            .find(|(key, _)| key == id)
-            .map(|(_, value)| value)
-            .ok_or("market lifecycle receipt disappeared")?;
-        if aggregate.finalities.len() != self.cluster.nodes.len()
-            || aggregate
-                .finalities
-                .iter()
-                .any(|f| f != &aggregate.finalities[0])
-            || aggregate.finalities[0] != expected_finality
-        {
-            return Err("native lifecycle finality is incomplete or inconsistent".into());
         }
         Ok(true)
     }
 
     fn verify_lifecycle_transaction(
         &self,
-        lifecycle: &crate::market_journal::MarketLifecycleRecord,
-    ) -> Result<crate::native_lifecycle::LifecycleFinality, String> {
-        let ingress = &lifecycle.ingress;
-        let confirmation = &ingress.confirmation;
-        let release = &confirmation.authorization.release;
-        let authority = &confirmation.authorization.authority;
+        finality: &crate::native_lifecycle::LifecycleFinality,
+    ) -> Result<(), String> {
         let tls = client_ssl_context(
             &self.coordinator.tls_certificate,
             &self.coordinator.tls_private_key,
@@ -303,65 +268,24 @@ impl NativeMarketRuntime {
             tls,
             Duration::from_secs(120),
         )?;
-        let scope: ApplicationReserveScope =
-            serde_json::from_value(private.call("scope", json!({}))?).map_err(err)?;
-        let client = private.chain()?;
-        let accepted = client.wait_accepted(
-            &confirmation.transaction_id,
+        let accepted = private.chain()?.wait_accepted(
+            &finality.transaction_id,
             Duration::from_secs(10),
             Duration::from_millis(100),
         )?;
-        let statement = release.verify(
-            &scope,
-            authority.permit.valid_until,
-            authority
-                .permit
-                .valid_until
-                .checked_add(1)
-                .ok_or("release deadline overflow")?,
-        )?;
         crate::native_finality::validate_accepted(
-            &confirmation.transaction_id,
-            statement,
-            release.before_root,
+            &finality.transaction_id,
+            finality.statement,
+            finality.before_root,
             &accepted,
         )?;
-        let head = client.application_reservation_snapshot(release.hold_id)?;
-        if scope != release.scope
-            || release.hold_id != authority.permit.reservation_id
-            || authority.permit.order_commitment != ingress.command.target.0
-            || head.binding.scope != release.scope
-            || head.binding.hold_id != authority.permit.reservation_id
-            || head.binding.asset_id != authority.permit.asset_id
-            || head.binding.amount_commitment != authority.permit.amount_commitment
-            || head.binding.valid_until != authority.permit.valid_until
-            || head.reserve_receipt_digest != authority.permit.reserve_receipt_digest
-            || head.status != "released"
-            || head.sequence
-                != release
-                    .sequence
-                    .checked_add(1)
-                    .ok_or("release sequence overflow")?
-            || head.head_receipt != statement
-            || head.state_root != accepted.after_root
-            || head.remaining_opening.is_some()
+        if accepted.block_id != finality.block_id
+            || accepted.height != finality.height
+            || accepted.after_root != finality.after_root
         {
-            return Err(
-                "DeFMI canonical state does not show release of the exact admitted reservation"
-                    .into(),
-            );
+            return Err("node finality differs from the accepted DeFMI release".into());
         }
-        Ok(crate::native_lifecycle::LifecycleFinality {
-            command: ingress.command.digest()?,
-            target: ingress.command.target,
-            transaction_id: accepted.tx_id,
-            block_id: accepted.block_id,
-            height: accepted.height,
-            statement,
-            before_root: accepted.before_root,
-            after_root: accepted.after_root,
-            released_sequence: head.sequence,
-        })
+        Ok(())
     }
 
     fn settle(
