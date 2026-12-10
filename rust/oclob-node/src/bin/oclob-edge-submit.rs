@@ -4,18 +4,19 @@ use oclob_core::application_crypto::SigningKey;
 use oclob_core::{Digest32, SecretOrder, Side, TimeInForce};
 use oclob_dekyx::deterministic_demo_environment;
 use oclob_edge::{
-    settlement_capability_commitment, EdgeOrderBundle, NodeEncryptionKey,
-    SealedSettlementCapability, MPC_PARTIES,
+    EdgeOrderBundle, MPC_PARTIES, NodeEncryptionKey, SealedSettlementCapability,
+    settlement_capability_commitment,
 };
 use oclob_node::corporate::{
-    prepare_reservation_from_note, CorporateNativeConfig, PreparedCorporateReserve,
+    CorporateNativeConfig, PreparedCorporateReserve, prepare_reservation_from_note,
 };
 use oclob_node::corporate_journal::{
     NativeCorporateJournal, StoredCorporateDelivery, StoredCorporateIntent,
 };
 use oclob_node::edge_client::{EdgeAdmissionReceipt, EdgeDistributor};
+use oclob_node::market_network::{MarketLifecycleIngress, MarketServiceConfig};
 use oclob_node::network::{
-    client_tls_context, load_secret_32, ClientIdentityConfig, ClusterPublicConfig,
+    ClientIdentityConfig, ClusterPublicConfig, client_tls_context, load_secret_32,
 };
 use rand::RngCore;
 use serde::de::DeserializeOwned;
@@ -241,6 +242,13 @@ fn run_native(
         journal.authorization_scope(config, identity)?;
         println!("{}", json!({"status":"authorization_scope_cached"}));
         return Ok(());
+    }
+    if std::env::var("OCLOB_NATIVE_PUBLISH_LIFECYCLE")
+        .ok()
+        .as_deref()
+        == Some("1")
+    {
+        return publish_market_lifecycle(&journal, &request_id, identity, cluster);
     }
     if std::env::var("OCLOB_NATIVE_CANCEL_ORDER").ok().as_deref() == Some("1") {
         let intent = journal
@@ -513,6 +521,105 @@ fn run_native(
         json!({"status": "pretrade_reserved_and_admitted", "nodes": MPC_PARTIES,
         "order_commitment": receipt.commitment().hex(), "native_pretrade": true, "durable_corporate_journal": true,
         "reused_completed_receipt": reused_receipt})
+    );
+    Ok(())
+}
+
+fn publish_market_lifecycle(
+    journal: &NativeCorporateJournal,
+    request_id: &str,
+    identity: &ClientIdentityConfig,
+    cluster: &ClusterPublicConfig,
+) -> Result<(), String> {
+    let intent = journal
+        .intent(request_id)?
+        .ok_or("market lifecycle delivery has no original corporate intent")?;
+    let receipt: EdgeAdmissionReceipt = journal
+        .stage(request_id, "receipt")?
+        .ok_or("market lifecycle delivery has no original admission receipt")?;
+    let route: Option<([u8; 32], [u8; 32])> = journal.stage(request_id, "market")?;
+    let (expected_endpoint, _) = route.ok_or(
+        "this order was not durably handed to the market; standalone releases need no market delivery",
+    )?;
+
+    let saved: Option<MarketLifecycleIngress> =
+        journal.stage(request_id, "market-lifecycle-input")?;
+    let supplied = std::env::var_os("OCLOB_NATIVE_LIFECYCLE_FILE").map(PathBuf::from);
+    let input: MarketLifecycleIngress = if let Some(path) = supplied {
+        let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if metadata.permissions().mode() & 0o077 != 0 || metadata.len() > MAX_FILE_BYTES {
+            return Err(
+                "lifecycle receipt file must be owner-only and within the size bound".into(),
+            );
+        }
+        let candidate: MarketLifecycleIngress = read_json(&path)?;
+        if let Some(previous) = &saved {
+            if previous.digest()? != candidate.digest()? {
+                return Err("market lifecycle retry differs from the saved first receipt".into());
+            }
+        }
+        candidate
+    } else {
+        saved.ok_or("market lifecycle receipt is absent; set OCLOB_NATIVE_LIFECYCLE_FILE")?
+    };
+    input
+        .command
+        .verify(&receipt.manifest, input.command.issued_at)?;
+    let command = input.command.digest()?;
+    if input.command.target != receipt.commitment()
+        || input.command.market_id != cluster.market_id
+        || input.certificate.market_id != cluster.market_id
+        || input.certificate.commitment.0 != command
+        || input.confirmation.authorization.command != command
+        || input.confirmation.authorization.release.operation_id != command
+        || input
+            .confirmation
+            .authorization
+            .authority
+            .permit
+            .order_commitment
+            != receipt.commitment().0
+        || input.confirmation.authorization.release.reason != input.command.reason
+    {
+        return Err("market lifecycle receipt differs from the original admitted order".into());
+    }
+    let config_path = std::env::var_os("OCLOB_MARKET_CONFIG")
+        .ok_or("market-routed lifecycle delivery requires OCLOB_MARKET_CONFIG")?;
+    let config_path = PathBuf::from(config_path);
+    let market: MarketServiceConfig = read_json(&config_path)?;
+    market.require_deployment_policy(cluster)?;
+    let endpoint_digest: [u8; 32] =
+        Sha256::digest(serde_json::to_vec(&market.endpoint).map_err(|e| e.to_string())?).into();
+    if endpoint_digest != expected_endpoint {
+        return Err(
+            "lifecycle destination differs from the original durable market receipt".into(),
+        );
+    }
+    let digest = input.digest()?;
+    let acknowledged: Option<([u8; 32], [u8; 32])> =
+        journal.stage(request_id, "market-lifecycle")?;
+    if let Some(saved_ack) = acknowledged {
+        if saved_ack != (endpoint_digest, digest) {
+            return Err("market lifecycle acknowledgement differs from the saved receipt".into());
+        }
+        println!(
+            "{}",
+            json!({"status":"market_lifecycle_durable_acknowledged", "already_present":true})
+        );
+        return Ok(());
+    }
+    let saved = journal.save_stage(request_id, "market-lifecycle-input", &input, &intent)?;
+    if saved.digest()? != digest {
+        return Err("market lifecycle first-seen receipt changed".into());
+    }
+    oclob_node::market_network::submit_lifecycle(&market.endpoint, identity, &input)?;
+    let ack = (endpoint_digest, digest);
+    if journal.save_stage(request_id, "market-lifecycle", &ack, &intent)? != ack {
+        return Err("durable market lifecycle acknowledgement changed".into());
+    }
+    println!(
+        "{}",
+        json!({"status":"market_lifecycle_durable_acknowledged", "already_present":false})
     );
     Ok(())
 }

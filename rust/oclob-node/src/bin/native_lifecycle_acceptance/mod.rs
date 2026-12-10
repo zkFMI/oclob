@@ -1,11 +1,12 @@
 //! Actual native lifecycle laboratory, reusing the resident protocol and VM.
 use super::*;
+use defmi::application_settlement::ApplicationNoteRelease;
+use oclob_node::market_network::{MarketLifecycleIngress, MarketServiceConfig};
 use oclob_node::native_lifecycle::{
-    certify_native_release, order_lifecycle, LifecycleCommand, LifecycleFinality,
-    NativeReleaseConfirmation, NativeReleaseRequest,
+    LifecycleCommand, LifecycleFinality, NativeReleaseConfirmation, NativeReleaseRequest,
+    certify_native_release, order_lifecycle,
 };
 use oclob_ordering::OrderCertificate;
-use defmi::application_settlement::ApplicationNoteRelease;
 
 pub(super) fn run(
     phase: &str,
@@ -334,13 +335,33 @@ pub(super) fn run(
             return Err("node did not durably and idempotently terminate its order".into());
         }
     }
+    let market_delivery = if let Some(market_path) = std::env::var_os("OCLOB_MARKET_CONFIG") {
+        let market_path = market_path
+            .into_string()
+            .map_err(|_| "market config path is not valid UTF-8")?;
+        let market_config: MarketServiceConfig = read(&market_path)?;
+        market_config.require_deployment_policy(&cluster)?;
+        oclob_node::market_network::submit_lifecycle(
+            &market_config.endpoint,
+            &coordinator,
+            &MarketLifecycleIngress {
+                version: 1,
+                command: command.clone(),
+                certificate: certificate.clone(),
+                confirmation,
+            },
+        )?;
+        "durable_market_acknowledged"
+    } else {
+        "standalone_order_release_only"
+    };
     publish_result(
         &serde_json::to_value(certificate)?,
         &format!("/handoff/native-{phase}-certificate.json"),
     )?;
     publish_result(
         &json!({"contract_sha256": contract_hash, "kind": phase, "canonical_transaction": accepted.tx_id,
-        "statement": hex::encode(accepted.statement), "node_observations": 7, "head_sequence_before": head.sequence,
+        "statement": hex::encode(accepted.statement), "node_observations": 7, "market_delivery": market_delivery, "head_sequence_before": head.sequence,
         "head_sequence_after": after.sequence, "exact_retry_unchanged": true, "canonical_root": hex::encode(accepted.after_root)}),
         &format!("/handoff/native-{phase}-result.json"),
     )?;

@@ -124,20 +124,24 @@ fn owner_authorization_and_real_expiry_are_distinct() {
     let mut changed = command.clone();
     changed.target.0[0] ^= 1;
     assert!(changed.verify(&manifest, 1_900_000_002).is_err());
-    assert!(LifecycleCommand::cancel(
-        &manifest,
-        1_900_000_001,
-        1_900_000_100,
-        [57; 32],
-        &SigningKey::from_bytes(&[58; 64])
-    )
-    .is_err());
-    assert!(LifecycleCommand::expire(
-        &manifest,
-        manifest.retention_deadline,
-        manifest.retention_deadline + 10
-    )
-    .is_err());
+    assert!(
+        LifecycleCommand::cancel(
+            &manifest,
+            1_900_000_001,
+            1_900_000_100,
+            [57; 32],
+            &SigningKey::from_bytes(&[58; 64])
+        )
+        .is_err()
+    );
+    assert!(
+        LifecycleCommand::expire(
+            &manifest,
+            manifest.retention_deadline,
+            manifest.retention_deadline + 10
+        )
+        .is_err()
+    );
     let expired = LifecycleCommand::expire(
         &manifest,
         manifest.retention_deadline + 1,
@@ -145,6 +149,26 @@ fn owner_authorization_and_real_expiry_are_distinct() {
     )
     .unwrap();
     assert!(expired.signature.is_empty());
+    fs::remove_dir_all(store.path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn an_admitted_but_unordered_waiting_order_can_be_owner_cancelled() {
+    let (mut store, manifest, owner, _) = fixture();
+    let command =
+        LifecycleCommand::cancel(&manifest, 1_900_000_001, 1_900_000_100, [87; 32], &owner)
+            .unwrap();
+    let digest = store
+        .register_lifecycle(command.clone(), 1_900_000_002)
+        .unwrap();
+    assert!(store.lifecycle_share(digest).is_err());
+    assert!(store.lifecycle_blocks(manifest.commitment));
+    assert!(
+        !store
+            .state
+            .ordered_commitments
+            .contains(&manifest.commitment.hex())
+    );
     fs::remove_dir_all(store.path.parent().unwrap()).unwrap();
 }
 
@@ -193,9 +217,11 @@ fn ordered_lifecycle_blocks_matching_and_survives_reopen() {
         .unwrap();
     assert!(store.lifecycle_share(digest).is_ok());
     assert!(store.require_lifecycle_barrier().is_err());
-    assert!(store
-        .prepare_round(&manifest.market_id, &[], manifest.commitment, 1_900_000_003)
-        .is_err());
+    assert!(
+        store
+            .prepare_round(&manifest.market_id, &[], manifest.commitment, 1_900_000_003)
+            .is_err()
+    );
     assert!(store.remove_terminal(manifest.commitment).is_err());
     assert_eq!(
         store

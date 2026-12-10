@@ -5,7 +5,7 @@ use crate::edge_client::AgreedRoundExecution;
 use crate::executor::RoundPlan;
 use crate::network::{ClusterPublicConfig, NodePrivateStateReceipt};
 use oclob_core::application_crypto::{Signature, Signer, SigningKey, VerifyingKey};
-use oclob_core::{validate_public_levels, Digest32, MpcBatchResult, MpcPriceLevel};
+use oclob_core::{Digest32, MpcBatchResult, MpcPriceLevel, validate_public_levels};
 use oclob_mpc::{matching_program, public_depth_digest, public_output_digest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -266,6 +266,19 @@ pub fn publish(path: &Path, book: &FinalizedPublicBook) -> Result<(), String> {
         .map_err(err)?
         .sync_all()
         .map_err(err)
+}
+
+/// Remove a snapshot whose book predates a durable lifecycle release receipt.
+/// The next MPC round will publish a fresh node-signed depth attestation.
+pub fn clear(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => File::open(path.parent().ok_or("public book parent absent")?)
+            .map_err(err)?
+            .sync_all()
+            .map_err(err),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(err(error)),
+    }
 }
 pub fn read(path: &Path) -> Result<Option<FinalizedPublicBook>, String> {
     let file = match File::open(path) {

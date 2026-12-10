@@ -1,14 +1,14 @@
 //! Resident native market. Financial input enters through authenticated intake,
 //! not scenario files. The separate acceptance mode only observes actual work.
 use oclob_node::market_journal::MarketJournal;
-use oclob_node::market_network::{serve, MarketServiceConfig};
+use oclob_node::market_network::{MarketServiceConfig, serve};
 use oclob_node::market_runtime::NativeMarketRuntime;
 use oclob_node::network::{
-    load_secret_32, server_tls_context, ClientIdentityConfig, ClusterPublicConfig,
+    ClientIdentityConfig, ClusterPublicConfig, load_secret_32, server_tls_context,
 };
-use oclob_settlement::native::{claim_authorization_evidence, NativeFillAuthorizationRequest};
+use oclob_settlement::native::{NativeFillAuthorizationRequest, claim_authorization_evidence};
 use serde::de::DeserializeOwned;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -134,21 +134,31 @@ fn reconcile_public_book(
     journal: &MarketJournal,
     cluster: &ClusterPublicConfig,
 ) -> Result<(), String> {
-    if let Some(done) = journal.completed()?.last() {
-        let book = done
-            .public_snapshot
-            .as_ref()
-            .ok_or("historical round lacks native depth; explicit migration required")?;
-        book.verify(
-            cluster,
-            book.attestations
-                .first()
-                .ok_or("depth signatures absent")?
-                .issued_at,
-            book.sequence,
-        )?;
-        oclob_node::public_depth::publish(Path::new("/market-public/current.json"), book)?;
+    let path = Path::new("/market-public/current.json");
+    let retirement_sequence = journal.latest_lifecycle_sequence()?;
+    let completed = journal.completed()?;
+    let Some(done) = completed.last() else {
+        return oclob_node::public_depth::clear(path);
+    };
+    let book = done
+        .public_snapshot
+        .as_ref()
+        .ok_or("historical round lacks native depth; explicit migration required")?;
+    if retirement_sequence > book.sequence {
+        // A release has entered the durable lifecycle queue. Keep the stale
+        // order list unpublished until all seven nodes confirm and a new MPC
+        // round signs the recomputed active book.
+        return oclob_node::public_depth::clear(path);
     }
+    book.verify(
+        cluster,
+        book.attestations
+            .first()
+            .ok_or("depth signatures absent")?
+            .issued_at,
+        book.sequence,
+    )?;
+    oclob_node::public_depth::publish(path, book)?;
     Ok(())
 }
 fn read<T: DeserializeOwned>(path: impl AsRef<Path>) -> Result<T, String> {
@@ -172,11 +182,17 @@ fn wait_rounds(journal: &MarketJournal, n: usize) -> Result<(), String> {
 }
 fn status(journal: &MarketJournal) -> Result<Value, String> {
     let rounds = journal.completed()?;
+    let lifecycle = journal.lifecycle_records()?;
+    let pending_lifecycle = lifecycle
+        .iter()
+        .filter(|(_, record)| record.finalities.len() < 7)
+        .count();
     Ok(
         json!({"completed_market_rounds":rounds.len(),"autonomously_settled_fills":rounds.iter().flat_map(|r|&r.result.slots).filter(|s|s.matched).count(),
         "completed_round_digests":rounds.iter().map(|r|hex::encode(r.certificate.digest())).collect::<Vec<_>>(),
         "transaction_ids":rounds.iter().filter_map(|r|r.transaction_id.as_ref()).collect::<Vec<_>>(),
-        "canonical_roots":rounds.iter().filter_map(|r|r.canonical_root.map(hex::encode)).collect::<Vec<_>>()}),
+        "canonical_roots":rounds.iter().filter_map(|r|r.canonical_root.map(hex::encode)).collect::<Vec<_>>(),
+        "received_lifecycle_releases":lifecycle.len(), "lifecycle_releases_awaiting_all_node_finality":pending_lifecycle}),
     )
 }
 /// Lab observer, never an executor: assertions derive from the live service's

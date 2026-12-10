@@ -189,7 +189,7 @@ impl NodeShareStore {
         self.state
             .lifecycle
             .values()
-            .any(|entry| entry.command.target == target && entry.certificate.is_some())
+            .any(|entry| entry.command.target == target)
     }
 
     pub(crate) fn register_lifecycle(
@@ -217,15 +217,6 @@ impl NodeShareStore {
         command
             .verify(&record.manifest, now)
             .map_err(NodeError::Ordering)?;
-        if !self
-            .state
-            .ordered_commitments
-            .contains(&command.target.hex())
-        {
-            return Err(NodeError::Ordering(
-                "lifecycle target has not entered the ordered market".into(),
-            ));
-        }
         let previous = self.state.clone();
         self.state.lifecycle.insert(
             hex::encode(digest),

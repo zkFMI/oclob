@@ -10,10 +10,10 @@ use defmi::note_chain::NoteClaim;
 use oclob_core::application_crypto::SigningKey;
 use oclob_edge::SealedReservationAuthority;
 use oclob_settlement::native::{
-    NativeClaimAuthorizationCommitment, NativeClaimAuthorizationIssue, NativeClaimLeg,
-    NativeParticipantClaimAuthorizations, CLAIM_AUTHORIZATION_ISSUE_VERSION,
+    CLAIM_AUTHORIZATION_ISSUE_VERSION, NativeClaimAuthorizationCommitment,
+    NativeClaimAuthorizationIssue, NativeClaimLeg, NativeParticipantClaimAuthorizations,
 };
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -912,16 +912,22 @@ impl NativeCorporateJournal {
     ) -> Result<T, String> {
         if !matches!(
             stage,
-            "reserve" | "admission" | "delivery" | "market-input" | "market"
+            "reserve"
+                | "admission"
+                | "delivery"
+                | "market-input"
+                | "market"
+                | "market-lifecycle-input"
+                | "market-lifecycle"
         ) {
             return Err("unknown corporate submission stage".into());
         }
-        self.put_first(
-            &record_id(stage, id)?,
-            body,
-            intent.accepted_at,
-            intent.expires_at,
-        )
+        let expires = if stage.starts_with("market-lifecycle") {
+            u64::MAX
+        } else {
+            intent.expires_at
+        };
+        self.put_first(&record_id(stage, id)?, body, intent.accepted_at, expires)
     }
 
     pub fn save_receipt(
@@ -1238,6 +1244,8 @@ fn record_id(stage: &str, id: &str) -> Result<String, String> {
                 | "authorization-end"
                 | "market-input"
                 | "market"
+                | "market-lifecycle-input"
+                | "market-lifecycle"
         )
     {
         return Err("corporate request ID or stage is invalid".into());
@@ -1269,7 +1277,7 @@ mod tests {
     use curve25519_dalek::scalar::Scalar;
     use oclob_core::application_crypto::SigningKey;
     use oclob_core::{SecretOrder, Side, TimeInForce};
-    use oclob_edge::{EdgeOrderBundle, NodeDecryptionKey, NodeEncryptionKey, MPC_PARTIES};
+    use oclob_edge::{EdgeOrderBundle, MPC_PARTIES, NodeDecryptionKey, NodeEncryptionKey};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::{Arc, Barrier};
@@ -1403,9 +1411,11 @@ mod tests {
         let replacement = issuer
             .issue_wallet(21, b"replacement-holder", &mut rand::rngs::OsRng)
             .unwrap();
-        assert!(journal
-            .enroll_eligibility(&config, scope, &replacement.seal_custody(&public).unwrap())
-            .is_err());
+        assert!(
+            journal
+                .enroll_eligibility(&config, scope, &replacement.seal_custody(&public).unwrap())
+                .is_err()
+        );
         drop(wallet);
         drop(journal);
         let journal =
@@ -1419,9 +1429,11 @@ mod tests {
         verifier
             .verify_order([77; 32], nullifier, 1000, &proof, 100)
             .unwrap();
-        assert!(verifier
-            .verify_order([77; 32], nullifier, 1000, &proof, 100)
-            .is_err());
+        assert!(
+            verifier
+                .verify_order([77; 32], nullifier, 1000, &proof, 100)
+                .is_err()
+        );
         let mut bad = config.clone();
         // X25519 clamps the low three bits; change an effective secret bit.
         bad.credential_custody_seed[0] ^= 8;
@@ -1543,11 +1555,12 @@ mod tests {
                 ..
             }
         ));
-        assert!(api
-            .journal
-            .stage::<PreparedCorporateReserve>("api-order-1", "reserve")
-            .unwrap()
-            .is_none());
+        assert!(
+            api.journal
+                .stage::<PreparedCorporateReserve>("api-order-1", "reserve")
+                .unwrap()
+                .is_none()
+        );
         let reopened = CorporateApi {
             journal: NativeCorporateJournal::open(
                 files.path(),
@@ -1631,13 +1644,10 @@ mod tests {
         assert_eq!(client_bytes, fs::read(client_files.path()).unwrap());
         assert!(!client_files.root.join("dispatch.enc").exists());
         assert!(client.reservations().unwrap().is_empty());
-        assert!(NativeCorporateJournal::open(
-            server_files.path(),
-            &[82; 32],
-            &api.config,
-            &api.cluster
-        )
-        .is_err());
+        assert!(
+            NativeCorporateJournal::open(server_files.path(), &[82; 32], &api.config, &api.cluster)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1700,17 +1710,23 @@ mod tests {
             .save_authorization("auth-001", &authorization, &config)
             .unwrap();
         let digest = saved.digest().unwrap();
-        assert!(journal
-            .stage::<serde_json::Value>("auth-001", "reserve")
-            .unwrap()
-            .is_none());
+        assert!(
+            journal
+                .stage::<serde_json::Value>("auth-001", "reserve")
+                .unwrap()
+                .is_none()
+        );
         let bytes = fs::read(files.path()).unwrap();
-        assert!(!bytes
-            .windows(intent.order_wire.len())
-            .any(|w| w == intent.order_wire));
-        assert!(!bytes
-            .windows(intent.signing_key.len())
-            .any(|w| w == intent.signing_key));
+        assert!(
+            !bytes
+                .windows(intent.order_wire.len())
+                .any(|w| w == intent.order_wire)
+        );
+        assert!(
+            !bytes
+                .windows(intent.signing_key.len())
+                .any(|w| w == intent.signing_key)
+        );
         drop(journal);
         let reopened =
             NativeCorporateJournal::open(files.path(), &[19; 32], &config, &cluster).unwrap();
@@ -1720,9 +1736,11 @@ mod tests {
         assert!(restored.mandate == saved.mandate);
         assert_eq!(restored.order_wire, intent.order_wire);
         let (another, other_authorization) = authorized_intent(&config, 22);
-        assert!(reopened
-            .save_authorization("auth-001", &other_authorization, &config)
-            .is_err());
+        assert!(
+            reopened
+                .save_authorization("auth-001", &other_authorization, &config)
+                .is_err()
+        );
         assert!(reopened.save_intent("auth-001", &another).is_err());
     }
 
@@ -1794,9 +1812,11 @@ mod tests {
         assert_eq!(fingerprints.len(), 4);
 
         let encrypted = fs::read(files.path()).unwrap();
-        assert!(!encrypted
-            .windows(first_wire.len())
-            .any(|window| window == first_wire));
+        assert!(
+            !encrypted
+                .windows(first_wire.len())
+                .any(|window| window == first_wire)
+        );
         drop(journal);
         let reopened =
             NativeCorporateJournal::open(files.path(), &[19; 32], &config, &cluster).unwrap();
@@ -1846,22 +1866,26 @@ mod tests {
 
         let mut conflicting = issue.clone();
         conflicting.instruction_nullifier[0] ^= 1;
-        assert!(reopened
-            .issue_claim_authorizations(
-                &conflicting,
-                conflicting.payer.reservation_id,
-                102,
-                &signer,
-            )
-            .is_err());
+        assert!(
+            reopened
+                .issue_claim_authorizations(
+                    &conflicting,
+                    conflicting.payer.reservation_id,
+                    102,
+                    &signer,
+                )
+                .is_err()
+        );
         let wrong_signer = SigningKey::from_bytes(&[79; 64]);
-        assert!(reopened
-            .saved_claim_authorizations(
-                &issue,
-                issue.payer.reservation_id,
-                wrong_signer.verifying_key().to_bytes(),
-            )
-            .is_err());
+        assert!(
+            reopened
+                .saved_claim_authorizations(
+                    &issue,
+                    issue.payer.reservation_id,
+                    wrong_signer.verifying_key().to_bytes(),
+                )
+                .is_err()
+        );
 
         let mut next_issue = issue.clone();
         next_issue.instruction_nullifier = [80; 32];
@@ -1870,10 +1894,11 @@ mod tests {
         let next = reopened
             .issue_claim_authorizations(&next_issue, next_issue.payer.reservation_id, 103, &signer)
             .unwrap();
-        assert!(next
-            .claims
-            .iter()
-            .all(|claim| !fingerprints.contains(&claim.authorization.key_fingerprint)));
+        assert!(
+            next.claims
+                .iter()
+                .all(|claim| !fingerprints.contains(&claim.authorization.key_fingerprint))
+        );
     }
 
     #[test]
@@ -1893,18 +1918,22 @@ mod tests {
         journal
             .end_unprepared_authorization("first", 101, AuthorizationEndReason::InsufficientFunding)
             .unwrap();
-        assert!(journal
-            .mark_reserve_send_started("first", authorization.digest().unwrap(), 102)
-            .is_err());
+        assert!(
+            journal
+                .mark_reserve_send_started("first", authorization.digest().unwrap(), 102)
+                .is_err()
+        );
         assert!(journal.require_turn("first").is_err());
         journal.require_turn("second").unwrap();
         drop(journal);
         let journal =
             NativeCorporateJournal::open(files.path(), &[19; 32], &config, &cluster).unwrap();
         assert!(journal.ended_authorization("first").unwrap().is_some());
-        assert!(journal
-            .mark_reserve_send_started("first", authorization.digest().unwrap(), 103)
-            .is_err());
+        assert!(
+            journal
+                .mark_reserve_send_started("first", authorization.digest().unwrap(), 103)
+                .is_err()
+        );
         journal.require_turn("second").unwrap();
     }
 
@@ -1930,32 +1959,40 @@ mod tests {
                     &intent,
                 )
                 .unwrap();
-            assert!(journal
-                .end_unprepared_authorization(stage, 1001, AuthorizationEndReason::Expired)
-                .is_err());
+            assert!(
+                journal
+                    .end_unprepared_authorization(stage, 1001, AuthorizationEndReason::Expired)
+                    .is_err()
+            );
         }
         journal.save_intent("live", &intent).unwrap();
         journal
             .save_authorization("live", &authorization, &config)
             .unwrap();
-        assert!(journal
-            .end_unprepared_authorization("live", 1000, AuthorizationEndReason::Expired)
-            .is_err());
+        assert!(
+            journal
+                .end_unprepared_authorization("live", 1000, AuthorizationEndReason::Expired)
+                .is_err()
+        );
         journal
             .mark_reserve_send_started("live", authorization.digest().unwrap(), 101)
             .unwrap();
-        assert!(journal
-            .end_unprepared_authorization("live", 1001, AuthorizationEndReason::Expired)
-            .is_err());
+        assert!(
+            journal
+                .end_unprepared_authorization("live", 1001, AuthorizationEndReason::Expired)
+                .is_err()
+        );
         let mut legacy = intent;
         legacy.reserve_send_tracking = false;
         journal.save_intent("legacy", &legacy).unwrap();
         journal
             .save_authorization("legacy", &authorization, &config)
             .unwrap();
-        assert!(journal
-            .end_unprepared_authorization("legacy", 1001, AuthorizationEndReason::Expired)
-            .is_err());
+        assert!(
+            journal
+                .end_unprepared_authorization("legacy", 1001, AuthorizationEndReason::Expired)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1973,12 +2010,16 @@ mod tests {
             journal
                 .save_authorization(id, &authorization, &config)
                 .unwrap();
-            assert!(!queue
-                .enqueue_authorized(&journal, &config, id, None)
-                .unwrap());
-            assert!(queue
-                .enqueue_authorized(&journal, &config, id, None)
-                .unwrap());
+            assert!(
+                !queue
+                    .enqueue_authorized(&journal, &config, id, None)
+                    .unwrap()
+            );
+            assert!(
+                queue
+                    .enqueue_authorized(&journal, &config, id, None)
+                    .unwrap()
+            );
         }
         let unavailable = crate::network::ClientIdentityConfig {
             version: 2,
@@ -2034,13 +2075,17 @@ mod tests {
             zkpi_defmi_sdk::corporate::OutboxState::AbortedBeforeReserve { .. }
         )));
         for id in ["expired", "interrupted"] {
-            assert!(journal
-                .stage::<serde_json::Value>(id, "reserve")
-                .unwrap()
-                .is_none());
-            assert!(journal
-                .mark_reserve_send_started(id, authorization.digest().unwrap(), 1003)
-                .is_err());
+            assert!(
+                journal
+                    .stage::<serde_json::Value>(id, "reserve")
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                journal
+                    .mark_reserve_send_started(id, authorization.digest().unwrap(), 1003)
+                    .is_err()
+            );
         }
     }
 
@@ -2053,11 +2098,13 @@ mod tests {
         let second =
             NativeCorporateJournal::open(files.path(), &[19; 32], &config, &cluster).unwrap();
         let guard = first.acquire_intake().unwrap();
-        assert!(crate::corporate_dispatch::acquire_corporate_lock(
-            &second.path.with_extension("intake.lock"),
-            false
-        )
-        .is_err());
+        assert!(
+            crate::corporate_dispatch::acquire_corporate_lock(
+                &second.path.with_extension("intake.lock"),
+                false
+            )
+            .is_err()
+        );
         drop(guard);
         assert!(second.acquire_intake().is_ok());
     }
@@ -2069,24 +2116,34 @@ mod tests {
         let journal =
             NativeCorporateJournal::initialize(files.path(), &[19; 32], &config, &cluster).unwrap();
         journal.save_intent("fenced-001", &intent(21)).unwrap();
-        assert!(!journal
-            .seal_never_dispatched("fenced-001", [31; 32], 1000)
-            .unwrap());
-        assert!(journal
-            .seal_never_dispatched("fenced-001", [31; 32], 1001)
-            .unwrap());
-        assert!(journal
-            .mark_reserve_send_started("fenced-001", [31; 32], 1002)
-            .is_err());
+        assert!(
+            !journal
+                .seal_never_dispatched("fenced-001", [31; 32], 1000)
+                .unwrap()
+        );
+        assert!(
+            journal
+                .seal_never_dispatched("fenced-001", [31; 32], 1001)
+                .unwrap()
+        );
+        assert!(
+            journal
+                .mark_reserve_send_started("fenced-001", [31; 32], 1002)
+                .is_err()
+        );
         drop(journal);
         let reopened =
             NativeCorporateJournal::open(files.path(), &[19; 32], &config, &cluster).unwrap();
-        assert!(reopened
-            .seal_never_dispatched("fenced-001", [31; 32], 1003)
-            .unwrap());
-        assert!(reopened
-            .mark_reserve_send_started("fenced-001", [32; 32], 1004)
-            .is_err());
+        assert!(
+            reopened
+                .seal_never_dispatched("fenced-001", [31; 32], 1003)
+                .unwrap()
+        );
+        assert!(
+            reopened
+                .mark_reserve_send_started("fenced-001", [32; 32], 1004)
+                .is_err()
+        );
     }
 
     #[test]
@@ -2098,16 +2155,20 @@ mod tests {
         let mut legacy = intent(21);
         legacy.reserve_send_tracking = false;
         journal.save_intent("legacy-001", &legacy).unwrap();
-        assert!(!journal
-            .seal_never_dispatched("legacy-001", [31; 32], 1001)
-            .unwrap());
+        assert!(
+            !journal
+                .seal_never_dispatched("legacy-001", [31; 32], 1001)
+                .unwrap()
+        );
         journal.save_intent("ambiguous-001", &intent(22)).unwrap();
         journal
             .mark_reserve_send_started("ambiguous-001", [32; 32], 999)
             .unwrap();
-        assert!(!journal
-            .seal_never_dispatched("ambiguous-001", [32; 32], 1001)
-            .unwrap());
+        assert!(
+            !journal
+                .seal_never_dispatched("ambiguous-001", [32; 32], 1001)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -2150,9 +2211,11 @@ mod tests {
             NativeCorporateJournal::initialize(files.path(), &[71; 32], &config, &cluster).unwrap();
         assert_eq!(record_id("cancel", "first").unwrap(), "cancel:first");
         assert!(journal.cancellation("first").unwrap().is_none());
-        assert!(journal
-            .save_stage("first", "cancel", &serde_json::json!({}), &intent(20))
-            .is_err());
+        assert!(
+            journal
+                .save_stage("first", "cancel", &serde_json::json!({}), &intent(20))
+                .is_err()
+        );
     }
 
     #[test]
@@ -2171,9 +2234,11 @@ mod tests {
         assert!(bytes.starts_with(b"QOMMOUT1"));
         let clear = serde_json::to_vec(&original).unwrap();
         assert!(!bytes.windows(clear.len()).any(|window| window == clear));
-        assert!(!bytes
-            .windows(b"CORPORATE-UNIT".len())
-            .any(|w| w == b"CORPORATE-UNIT"));
+        assert!(
+            !bytes
+                .windows(b"CORPORATE-UNIT".len())
+                .any(|w| w == b"CORPORATE-UNIT")
+        );
         assert_eq!(
             fs::metadata(files.path()).unwrap().permissions().mode() & 0o777,
             0o600
@@ -2266,9 +2331,11 @@ mod tests {
         journal.save_intent("second", &intent(22)).unwrap();
         assert!(journal.require_turn("first").is_ok());
         assert!(journal.require_turn("second").is_err());
-        assert!(journal
-            .save_stage("first", "receipt", &true, &first)
-            .is_err());
+        assert!(
+            journal
+                .save_stage("first", "receipt", &true, &first)
+                .is_err()
+        );
         assert!(journal.require_turn("second").is_err());
         drop(journal);
         let reopened =

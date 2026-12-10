@@ -2,12 +2,14 @@
 //! and threshold-encrypted reservation authority, never an order body.
 use crate::edge_client::EdgeAdmissionReceipt;
 use crate::market_journal::MarketJournal;
+use crate::native_lifecycle::{LifecycleCommand, NativeReleaseConfirmation};
 use crate::network::{
-    certificate_fingerprint, client_tls_context, ClientIdentityConfig, ClusterPublicConfig,
-    ServerTlsConfig,
+    ClientIdentityConfig, ClusterPublicConfig, ServerTlsConfig, certificate_fingerprint,
+    client_tls_context,
 };
 use oclob_core::application_crypto::{Signature, Signer, SigningKey, VerifyingKey};
 use oclob_edge::SealedReservationAuthority;
+use oclob_ordering::OrderCertificate;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -59,6 +61,34 @@ pub struct MarketIngress {
     pub receipt: EdgeAdmissionReceipt,
     pub authority: SealedReservationAuthority,
     pub signature: Vec<u8>,
+}
+
+/// A participant returns a completed native lifecycle to the market only
+/// after DeFMI has accepted the exact release transaction. The market still
+/// asks every node to confirm that transaction before changing its book.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarketLifecycleIngress {
+    pub version: u16,
+    pub command: LifecycleCommand,
+    pub certificate: OrderCertificate,
+    pub confirmation: NativeReleaseConfirmation,
+}
+impl MarketLifecycleIngress {
+    pub fn digest(&self) -> Result<[u8; 32], String> {
+        Ok(Sha256::new()
+            .chain_update(b"OCLOB:MARKET-LIFECYCLE-INGRESS:v1")
+            .chain_update(serde_json::to_vec(self).map_err(err)?)
+            .finalize()
+            .into())
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum MarketRequest {
+    Lifecycle(MarketLifecycleIngress),
+    Order(MarketIngress),
 }
 impl MarketIngress {
     fn statement(&self) -> Result<[u8; 32], String> {
@@ -163,6 +193,41 @@ pub fn submit(
     }
     Ok(())
 }
+
+pub fn submit_lifecycle(
+    endpoint: &MarketEndpoint,
+    identity: &ClientIdentityConfig,
+    input: &MarketLifecycleIngress,
+) -> Result<(), String> {
+    let tls = client_tls_context(
+        &identity.tls_certificate,
+        &identity.tls_private_key,
+        &identity.tls_ca,
+    )
+    .map_err(err)?;
+    let tcp = TcpStream::connect((endpoint.host.as_str(), endpoint.port)).map_err(err)?;
+    tcp.set_read_timeout(Some(Duration::from_secs(30)))
+        .map_err(err)?;
+    tcp.set_write_timeout(Some(Duration::from_secs(30)))
+        .map_err(err)?;
+    let mut stream = tls
+        .connector
+        .connect(&endpoint.server_name, tcp)
+        .map_err(|_| "market TLS handshake failed")?;
+    let certificate = stream
+        .ssl()
+        .peer_certificate()
+        .ok_or("market TLS peer absent")?;
+    if certificate_fingerprint(&certificate.to_der().map_err(err)?) != endpoint.certificate_sha256 {
+        return Err("market TLS peer differs from configured pin".into());
+    }
+    write_record(&mut stream, input, REQUEST_BYTES)?;
+    let ack: Acknowledgement = read_record(&mut stream, RESPONSE_BYTES)?;
+    if !ack.accepted || ack.digest != input.digest()? || ack.sequence == 0 {
+        return Err("market did not acknowledge exact durable lifecycle intake".into());
+    }
+    Ok(())
+}
 pub fn serve(
     listener: TcpListener,
     tls: ServerTlsConfig,
@@ -202,12 +267,27 @@ pub(crate) fn receive_connection(
     if !config.participants.contains(&peer) {
         return Err("market intake caller is not a participant".into());
     }
-    let input: MarketIngress = read_record(&mut stream, REQUEST_BYTES)?;
-    let result = journal.accept(&input, cluster, crate::market_runtime::now()?);
+    let input: MarketRequest = read_record(&mut stream, REQUEST_BYTES)?;
+    let (result, digest) = match input {
+        MarketRequest::Order(input) => {
+            let digest = input.digest()?;
+            (
+                journal.accept(&input, cluster, crate::market_runtime::now()?),
+                digest,
+            )
+        }
+        MarketRequest::Lifecycle(input) => {
+            let digest = input.digest()?;
+            (
+                journal.accept_lifecycle(&input, cluster, crate::market_runtime::now()?),
+                digest,
+            )
+        }
+    };
     let ack = match result {
         Ok(sequence) => Acknowledgement {
             accepted: true,
-            digest: input.digest()?,
+            digest,
             sequence,
         },
         Err(_) => Acknowledgement {
@@ -508,30 +588,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(serde_json::to_vec(&restored.input).unwrap(), first_wire);
-        assert!(persist_market_dispatch(
-            &journal,
-            id,
-            &intent,
-            &cluster,
-            [18; 32],
-            &fixture_input.receipt,
-            &fixture_input.authority,
-        )
-        .is_err());
+        assert!(
+            persist_market_dispatch(
+                &journal,
+                id,
+                &intent,
+                &cluster,
+                [18; 32],
+                &fixture_input.receipt,
+                &fixture_input.authority,
+            )
+            .is_err()
+        );
         let mut changed = serde_json::to_value(&fixture_input.authority).unwrap();
         changed["ciphertext"][0] =
             serde_json::json!(changed["ciphertext"][0].as_u64().unwrap() ^ 1);
         let changed = serde_json::from_value(changed).unwrap();
-        assert!(persist_market_dispatch(
-            &journal,
-            id,
-            &intent,
-            &cluster,
-            endpoint,
-            &fixture_input.receipt,
-            &changed,
-        )
-        .is_err());
+        assert!(
+            persist_market_dispatch(
+                &journal,
+                id,
+                &intent,
+                &cluster,
+                endpoint,
+                &fixture_input.receipt,
+                &changed,
+            )
+            .is_err()
+        );
         let saved: StoredMarketDispatch = journal.stage(id, "market-input").unwrap().unwrap();
         assert_eq!(serde_json::to_vec(&saved.input).unwrap(), first_wire);
     }
