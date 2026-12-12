@@ -122,6 +122,32 @@ fn require_signed_rpc_envelope(params: &serde_json::Value, label: &str) -> Resul
     Ok(())
 }
 
+/// Per-slot journal header persisted at `pqc-settlement-slot:{id}:{slot}` without inline chunks
+/// so every individual `MarketJournal` record remains well below the 8 MiB outbox cap even for
+/// multi-slot matching rounds.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PqcSlotJournalHeader {
+    pub slot: usize,
+    pub operation_id_hex: String,
+    pub statement_digest_hex: String,
+    pub proof_sha512_hex: String,
+    pub proof: PqcMatchSettlementProof,
+    pub begin_params: serde_json::Value,
+    pub chunk_count: usize,
+    pub commit_params: serde_json::Value,
+}
+
+/// Crash-atomic manifest persisted last at `pqc-settlement:{id}` pointing to the per-slot headers
+/// and per-chunk payloads stored in `MarketJournal`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PqcRoundSettlementManifest {
+    pub round_id: [u8; 32],
+    pub public_output_sha256: [u8; 32],
+    pub slots: Vec<usize>,
+}
+
 /// Durable journal record carrying all matched slots' PQC proofs and DeFMI
 /// PQC note settlement transactions for one agreed OCLOB matching round.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

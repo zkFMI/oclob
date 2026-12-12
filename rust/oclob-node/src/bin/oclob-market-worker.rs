@@ -93,6 +93,26 @@ fn run() -> Result<(), String> {
     )
     .map_err(err)?;
     let listener = TcpListener::bind(("0.0.0.0", config.endpoint.port)).map_err(err)?;
+    let pqc_provider: Option<Arc<dyn oclob_node::pqc_producer::PqcSettlementProvider>> =
+        std::env::var("OCLOB_PQC_PRODUCER_URL")
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+            .map(|url| {
+                Arc::new(oclob_node::pqc_producer::HttpPqcSettlementProvider::new(
+                    url,
+                    Duration::from_secs(300),
+                )) as Arc<dyn oclob_node::pqc_producer::PqcSettlementProvider>
+            });
+    let pqc_rpc: Option<Arc<dyn oclob_node::pqc_producer::PqcDefmiRpc>> =
+        std::env::var("OCLOB_PQC_DEFMI_RPC_URL")
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+            .map(|url| {
+                Arc::new(oclob_node::pqc_producer::HttpPqcDefmiRpc::new(
+                    url,
+                    Duration::from_secs(120),
+                )) as Arc<dyn oclob_node::pqc_producer::PqcDefmiRpc>
+            });
     let engine = NativeMarketRuntime {
         cluster: cluster.clone(),
         coordinator,
@@ -101,6 +121,8 @@ fn run() -> Result<(), String> {
         journal: journal.clone(),
         committee: fs::read("/handoff/native-committee.bin").map_err(err)?,
         issuer: read("/public/native-issuer.json")?,
+        pqc_provider,
+        pqc_rpc,
     };
     std::thread::spawn(move || serve(listener, tls, config, cluster, journal));
     eprintln!("native market intake ready; durable progress loaded");

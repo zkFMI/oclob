@@ -177,8 +177,9 @@ impl MarketJournal {
         self.put(&key, plan, now, u64::MAX)
     }
 
-    /// Verify and durably persist a `PqcMode::On` settlement bundle at `pqc-settlement:{id}`.
-    /// Fails closed if any slot proof or DeFMI `Begin`/`Chunk`/`Commit` payload is invalid.
+    /// Verify and durably persist a `PqcMode::On` settlement bundle across per-chunk and
+    /// per-slot entries, committing the lightweight manifest last at `pqc-settlement:{id}`.
+    /// Every individual outbox record stays bounded (< 1 MiB) even for multi-slot rounds.
     #[allow(clippy::too_many_arguments)]
     pub fn save_pqc_settlement_bundle(
         &self,
@@ -192,7 +193,80 @@ impl MarketJournal {
         at: u64,
     ) -> Result<crate::pqc_settlement::PqcRoundSettlementBundle, String> {
         bundle.verify_all(expected_policy, market_id, round_id, output, slots)?;
-        self.put(&format!("pqc-settlement:{id}"), bundle, at, u64::MAX)
+        let mut slot_indices = Vec::with_capacity(bundle.slots.len());
+        for entry in &bundle.slots {
+            for (idx, chunk) in entry.chunk_params.iter().enumerate() {
+                let chunk_key = format!("pqc-settlement-chunk:{id}:{}:{idx}", entry.slot);
+                self.put(&chunk_key, chunk, at, u64::MAX)?;
+            }
+            let header = crate::pqc_settlement::PqcSlotJournalHeader {
+                slot: entry.slot,
+                operation_id_hex: entry.operation_id_hex.clone(),
+                statement_digest_hex: entry.statement_digest_hex.clone(),
+                proof_sha512_hex: entry.proof_sha512_hex.clone(),
+                proof: entry.proof.clone(),
+                begin_params: entry.begin_params.clone(),
+                chunk_count: entry.chunk_params.len(),
+                commit_params: entry.commit_params.clone(),
+            };
+            let slot_key = format!("pqc-settlement-slot:{id}:{}", entry.slot);
+            self.put(&slot_key, &header, at, u64::MAX)?;
+            slot_indices.push(entry.slot);
+        }
+        let manifest = crate::pqc_settlement::PqcRoundSettlementManifest {
+            round_id: bundle.round_id,
+            public_output_sha256: bundle.public_output_sha256,
+            slots: slot_indices,
+        };
+        self.put(&format!("pqc-settlement:{id}"), &manifest, at, u64::MAX)?;
+        self.load_pqc_settlement_bundle(id)?
+            .ok_or_else(|| "persisted PQC settlement bundle disappeared".to_owned())
+    }
+
+    /// Reassemble a previously persisted `PqcRoundSettlementBundle` from its manifest,
+    /// per-slot headers, and per-chunk payloads.
+    pub fn load_pqc_settlement_bundle(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::pqc_settlement::PqcRoundSettlementBundle>, String> {
+        let Some(manifest): Option<crate::pqc_settlement::PqcRoundSettlementManifest> =
+            self.get(&format!("pqc-settlement:{id}"))?
+        else {
+            return Ok(None);
+        };
+        let mut slots = Vec::with_capacity(manifest.slots.len());
+        for slot in &manifest.slots {
+            let slot_key = format!("pqc-settlement-slot:{id}:{slot}");
+            let header: crate::pqc_settlement::PqcSlotJournalHeader = self
+                .get(&slot_key)?
+                .ok_or_else(|| format!("missing durable PQC settlement slot header {slot_key}"))?;
+            if header.slot != *slot || header.chunk_count == 0 {
+                return Err("corrupted durable PQC settlement slot header".into());
+            }
+            let mut chunk_params = Vec::with_capacity(header.chunk_count);
+            for idx in 0..header.chunk_count {
+                let chunk_key = format!("pqc-settlement-chunk:{id}:{slot}:{idx}");
+                let chunk: serde_json::Value = self
+                    .get(&chunk_key)?
+                    .ok_or_else(|| format!("missing durable PQC settlement chunk {chunk_key}"))?;
+                chunk_params.push(chunk);
+            }
+            slots.push(crate::pqc_settlement::PqcSlotSettlement {
+                slot: header.slot,
+                operation_id_hex: header.operation_id_hex,
+                statement_digest_hex: header.statement_digest_hex,
+                proof_sha512_hex: header.proof_sha512_hex,
+                proof: header.proof,
+                begin_params: header.begin_params,
+                chunk_params,
+                commit_params: header.commit_params,
+            });
+        }
+        Ok(Some(crate::pqc_settlement::PqcRoundSettlementBundle {
+            round_id: manifest.round_id,
+            public_output_sha256: manifest.public_output_sha256,
+            slots,
+        }))
     }
     pub fn put<T: Serialize + DeserializeOwned>(
         &self,

@@ -11,7 +11,8 @@
 //!      deployment's governance quorum.
 //!
 //! The resulting bundle is verified with [`PqcRoundSettlementBundle::verify_all`] before
-//! being written durably to `MarketJournal` at `pqc-settlement:{id}`, where
+//! being written durably to `MarketJournal` across bounded per-chunk / per-slot entries
+//! plus a crash-atomic manifest at `pqc-settlement:{id}`, where
 //! `NativeMarketRuntime::settle_pqc` consumes and submits it.
 
 use crate::edge_client::AgreedRoundExecution;
@@ -20,6 +21,7 @@ use crate::pqc_settlement::{
     PqcMatchSettlementProof, PqcRoundSettlementBundle, PqcSlotSettlement, canonical_market_id,
     canonical_match_id,
 };
+use defmi::avalanche::AvalancheRpcClient;
 use defmi::facility::QuorumApproval;
 use defmi::pqc_notes::venue::{self, Components, FillDraft, FillShares, FillTerms};
 use defmi::pqc_notes::{Digest512, Reservation};
@@ -28,7 +30,10 @@ use defmi_avalanche_vm::research_pqc_notes::{
 };
 use defmi_avalanche_vm::transaction::TransactionEnvelope;
 use rand_core::OsRng;
-use sha2::{Digest, Sha512};
+use sha2::{Digest, Sha256, Sha512};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
 use zkfmi_crypto::mode::{DeploymentCryptoPolicy, ProofSecurity};
 use zkfmi_crypto::pqc_proof::AmountOpening;
 
@@ -55,6 +60,208 @@ pub fn canonical_pqc_operation_id(
     hash.update((slot as u64).to_be_bytes());
     hash.update(public_output_sha256);
     Ok(Digest512::from_bytes(hash.finalize().into()))
+}
+
+/// JSON-RPC transport boundary used by `NativeMarketRuntime::settle_pqc` to submit
+/// `defmivm.issuePqcNote{Begin,ProofChunk,Commit}`, poll `defmivm.txStatus`, and verify
+/// `defmivm.pqcNoteReceipt`.
+pub trait PqcDefmiRpc: Send + Sync {
+    fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String>;
+}
+
+/// Production DeFMI JSON-RPC adapter backed by [`defmi::avalanche::AvalancheRpcClient`].
+pub struct AvalanchePqcDefmiRpc {
+    client: AvalancheRpcClient,
+}
+
+impl AvalanchePqcDefmiRpc {
+    pub fn new(client: AvalancheRpcClient) -> Self {
+        Self { client }
+    }
+}
+
+impl PqcDefmiRpc for AvalanchePqcDefmiRpc {
+    fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+        self.client.call(method, params)
+    }
+}
+
+fn post_json_rpc(
+    endpoint: &str,
+    method: &str,
+    params: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
+    let trimmed = endpoint
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("PQC HTTP JSON-RPC endpoint must start with http://: {endpoint}"))?;
+    let (host_port, path) = match trimmed.find('/') {
+        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
+        None => (trimmed, "/"),
+    };
+    let body = serde_json::to_vec(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    }))
+    .map_err(|e| e.to_string())?;
+    let mut stream = TcpStream::connect(host_port)
+        .map_err(|e| format!("failed to connect to PQC JSON-RPC endpoint {host_port}: {e}"))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .and_then(|_| stream.set_write_timeout(Some(timeout)))
+        .map_err(|e| e.to_string())?;
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .and_then(|_| stream.write_all(&body))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("failed writing PQC JSON-RPC request: {e}"))?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("failed reading PQC JSON-RPC response: {e}"))?;
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("malformed HTTP response from PQC JSON-RPC endpoint")?;
+    let header = std::str::from_utf8(&raw[..sep])
+        .map_err(|_| "non-UTF8 HTTP header from PQC JSON-RPC endpoint")?;
+    if !header.starts_with("HTTP/1.1 200") && !header.starts_with("HTTP/1.0 200") {
+        return Err(format!(
+            "PQC JSON-RPC endpoint returned non-200 status: {}",
+            header.lines().next().unwrap_or("unknown")
+        ));
+    }
+    let decoded_body = decode_http_body(header, &raw[sep + 4..])?;
+    let response: serde_json::Value = serde_json::from_slice(&decoded_body)
+        .map_err(|e| format!("invalid JSON-RPC body: {e}"))?;
+    if let Some(error) = response.get("error").filter(|e| !e.is_null()) {
+        return Err(format!("PQC JSON-RPC {method} error: {error}"));
+    }
+    response
+        .get("result")
+        .cloned()
+        .ok_or_else(|| format!("PQC JSON-RPC {method} response missing result"))
+}
+
+fn decode_http_body(header: &str, raw_body: &[u8]) -> Result<Vec<u8>, String> {
+    let is_chunked = header.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    if !is_chunked {
+        return Ok(raw_body.to_vec());
+    }
+    let mut out = Vec::new();
+    let mut cursor = raw_body;
+    loop {
+        let line_end = cursor
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or("malformed chunked HTTP response")?;
+        let size_str = std::str::from_utf8(&cursor[..line_end])
+            .map_err(|_| "non-UTF8 chunk size")?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(size_str, 16)
+            .map_err(|_| "invalid hex chunk size in HTTP response")?;
+        cursor = &cursor[line_end + 2..];
+        if size == 0 {
+            break;
+        }
+        if cursor.len() < size + 2 || &cursor[size..size + 2] != b"\r\n" {
+            return Err("truncated chunked HTTP response".into());
+        }
+        out.extend_from_slice(&cursor[..size]);
+        cursor = &cursor[size + 2..];
+    }
+    Ok(out)
+}
+
+/// HTTP JSON-RPC client implementing [`PqcDefmiRpc`] for live DeFMI endpoints.
+pub struct HttpPqcDefmiRpc {
+    endpoint: String,
+    timeout: Duration,
+}
+
+impl HttpPqcDefmiRpc {
+    pub fn new(endpoint: impl Into<String>, timeout: Duration) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            timeout,
+        }
+    }
+}
+
+impl PqcDefmiRpc for HttpPqcDefmiRpc {
+    fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+        post_json_rpc(&self.endpoint, method, params, self.timeout)
+    }
+}
+
+/// HTTP JSON-RPC client implementing [`PqcSettlementProvider`] so `oclob-market-worker`
+/// automatically requests verified `PqcRoundSettlementBundle`s from a live PQC venue producer.
+pub struct HttpPqcSettlementProvider {
+    endpoint: String,
+    timeout: Duration,
+}
+
+impl HttpPqcSettlementProvider {
+    pub fn new(endpoint: impl Into<String>, timeout: Duration) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            timeout,
+        }
+    }
+}
+
+impl PqcSettlementProvider for HttpPqcSettlementProvider {
+    fn produce_round_bundle(
+        &self,
+        policy: &DeploymentCryptoPolicy,
+        base_asset: [u8; 32],
+        quote_asset: [u8; 32],
+        plan: &RoundPlan,
+        execution: &AgreedRoundExecution,
+        slots: &[usize],
+    ) -> Result<PqcRoundSettlementBundle, String> {
+        let result = post_json_rpc(
+            &self.endpoint,
+            "oclob.producePqcSettlementBundle",
+            serde_json::json!({
+                "policy": policy,
+                "baseAsset": hex::encode(base_asset),
+                "quoteAsset": hex::encode(quote_asset),
+                "plan": plan,
+                "execution": execution,
+                "slots": slots,
+            }),
+            self.timeout,
+        )?;
+        serde_json::from_value(result)
+            .map_err(|e| format!("invalid PqcRoundSettlementBundle from producer RPC: {e}"))
+    }
+}
+
+/// Production provider hook invoked automatically by `NativeMarketRuntime::settle_pqc`
+/// whenever a matched `PqcMode::On` round does not yet have a durable bundle in `MarketJournal`.
+pub trait PqcSettlementProvider: Send + Sync {
+    fn produce_round_bundle(
+        &self,
+        policy: &DeploymentCryptoPolicy,
+        base_asset: [u8; 32],
+        quote_asset: [u8; 32],
+        plan: &RoundPlan,
+        execution: &AgreedRoundExecution,
+        slots: &[usize],
+    ) -> Result<PqcRoundSettlementBundle, String>;
 }
 
 /// Live DeFMI PQC reservation state and 7-node shares for one matched OCLOB slot.
@@ -198,7 +405,8 @@ pub fn produce_pqc_round_settlement_bundle(
             securities: input.securities_reservation,
             cash: input.cash_reservation,
         };
-        let fill_draft = venue::draft_fill(policy, &fill_terms, venue_nodes, &fill_shares, &mut OsRng)?;
+        let fill_draft =
+            venue::draft_fill(policy, &fill_terms, venue_nodes, &fill_shares, &mut OsRng)?;
         let (reported_qty, reported_cash) = venue::read_report(&fill_draft.report)?;
         if reported_qty != quantity || reported_cash != notional {
             return Err("7-node PQC fill report disagrees with agreed OCLOB execution".into());
@@ -271,570 +479,188 @@ pub fn produce_pqc_round_settlement_bundle(
     Ok(PqcProducedRound { bundle, drafts })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::executor::NodeExecutionReceipt;
-    use crate::market_journal::MarketJournal;
-    use crate::market_network::{MarketEndpoint, MarketServiceConfig};
-    use crate::network::{ClusterNodePublic, ClusterPublicConfig};
-    use defmi::facility::QuorumAuthorizer;
-    use defmi::governance::{GovernanceSigner, public_development_keys_for_policy};
-    use defmi::pqc_notes::proof::{self, Basis, Escrow, IssuanceTerms, Recipient, SpentNote, Window};
-    use defmi::pqc_notes::{NoteOpening, SpendingKey};
-    use defmi_avalanche_vm::research_pqc_notes::{BEGIN_METHOD, CHUNK_METHOD, COMMIT_METHOD};
-    use defmi_avalanche_vm::state::State;
-    use oclob_core::application_crypto::SigningKey;
-    use oclob_core::{MAX_MATCH_SLOTS, MpcBatchResult, MpcSlotResult, OrderCommitment};
-    use oclob_edge::{NodeDecryptionKey, NodeEncryptionKey};
-    use oclob_ordering::OrderingCommittee;
-    use rand_core::RngCore;
-    use serde_json::json;
-    use std::collections::BTreeMap;
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
-    use zkfmi_crypto::hybrid::kem::HybridKemKey;
-    use zkfmi_crypto::mode::PqcMode;
-    use zkfmi_crypto::suite::Version;
-    use zkfmi_crypto::traits::KemDecapsulator;
-
-    const BASE_ASSET: [u8; 32] = [0x11; 32];
-    const QUOTE_ASSET: [u8; 32] = [0x22; 32];
-    const START_TIME: u64 = 1_790_000_000;
-
-    fn test_policy() -> DeploymentCryptoPolicy {
-        DeploymentCryptoPolicy {
-            version: Version::V1,
-            deployment_id: "oclob-pqc-producer-e2e".to_owned(),
-            mode: PqcMode::On,
-        }
-    }
-
-    fn fresh_id() -> Digest512 {
-        let mut bytes = [0u8; 64];
-        OsRng.fill_bytes(&mut bytes);
-        Digest512::from_bytes(bytes)
-    }
-
-    struct TestParty {
-        delivery: HybridKemKey,
-        key: SpendingKey,
-    }
-
-    impl TestParty {
-        fn new() -> Self {
-            Self {
-                delivery: HybridKemKey::generate().unwrap(),
-                key: SpendingKey::generate(&mut OsRng).unwrap(),
-            }
-        }
-
-        fn owner(&self, policy: &DeploymentCryptoPolicy) -> Digest512 {
-            self.key.commitment(policy).unwrap()
-        }
-
-        fn payee(&self, policy: &DeploymentCryptoPolicy) -> Recipient {
-            Recipient {
-                owner: self.owner(policy),
-                delivery_key: self.delivery.public_key(),
-            }
-        }
-    }
-
-    struct TempDir(PathBuf);
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn commit_on_state(
-        state: &mut State,
-        authorizer: &QuorumAuthorizer,
-        signers: &BTreeMap<String, GovernanceSigner>,
-        request: TransitionRequest,
-        proof: &[u8],
-        ts: u64,
-    ) {
-        let op = request.statement.operation_id;
-        let apply = |s: &mut State, action: Action| {
-            let before = s.root();
-            let stmt = action.approval_statement().unwrap();
-            let approval = authorizer.approve(stmt, before, signers).unwrap();
-            let bytes = action.encode(&approval, before).unwrap();
-            s.apply(&bytes, authorizer, ts).unwrap();
-        };
-        apply(state, Action::begin(request));
-        for index in 0..proof.len().div_ceil(PROOF_CHUNK_BYTES) {
-            let chunk = ProofChunk::from_proof(op, proof, index as u32).unwrap();
-            apply(state, Action::Chunk(chunk));
-        }
-        apply(state, Action::Commit(op));
-        assert!(state.research_pqc_notes.receipt(&op).is_some());
-    }
-
-    fn dummy_cluster(policy: &DeploymentCryptoPolicy) -> (ClusterPublicConfig, MarketServiceConfig, PathBuf, TempDir) {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("oclob-pqc-prod-{}-{suffix}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let journal_path = dir.join("market.journal");
-        let node_keys: [NodeEncryptionKey; 7] =
-            std::array::from_fn(|_| NodeDecryptionKey::generate().unwrap().public_key().unwrap());
-        let nodes = (0..7)
-            .map(|i| {
-                let sk = SigningKey::from_bytes(&[(i as u8) + 1; 64]);
-                ClusterNodePublic {
-                    party: i as u16,
-                    host: "127.0.0.1".into(),
-                    rpc_port: 18000 + i as u16,
-                    proof_port: 19000 + i as u16,
-                    server_name: format!("node-{i}.local"),
-                    tls_certificate_sha256: [(i as u8) + 10; 32],
-                    share_encryption_key: node_keys[i].clone(),
-                    receipt_verifying_key: sk.verifying_key().to_bytes(),
-                }
-            })
-            .collect::<Vec<_>>();
-        let cluster = ClusterPublicConfig {
-            version: 6,
-            deployment_crypto_policy: policy.clone(),
-            market_id: "SEC-CASH".into(),
-            program: "oclob_match_v1".into(),
-            settlement_release_threshold: 3,
-            nodes,
-        };
-        let config = MarketServiceConfig {
-            deployment_crypto_policy: policy.clone(),
-            endpoint: MarketEndpoint {
-                host: "127.0.0.1".into(),
-                port: 18100,
-                server_name: "market.local".into(),
-                certificate_sha256: [0x31; 32],
-            },
-            participants: vec![[0x41; 32]],
-            journal: journal_path.clone(),
-            journal_key: dir.join("market.key"),
-            base_asset: BASE_ASSET,
-            quote_asset: QUOTE_ASSET,
-        };
-        (cluster, config, journal_path, TempDir(dir))
-    }
-
-    #[test]
-    fn pqc_producer_journal_to_defmi_vm_fill_end_to_end() {
-        let policy = test_policy();
-        let all_signers = public_development_keys_for_policy(&policy).unwrap();
-        let nodes_vk = all_signers
-            .iter()
-            .map(|(n, s)| (n.clone(), s.verifying_key()))
-            .collect();
-        let authorizer = QuorumAuthorizer::new_for_deployment(
-            nodes_vk,
-            3,
-            1,
-            &policy.deployment_id,
-            policy.clone(),
-        )
-        .unwrap();
-        let quorum_signers: BTreeMap<String, GovernanceSigner> =
-            all_signers.into_iter().take(3).collect();
-
-        let mut vm_state = State {
-            deployment_crypto_policy: Some(policy.clone()),
-            ..State::default()
-        };
-
-        let seller = TestParty::new();
-        let buyer = TestParty::new();
-        let venue_nodes = venue::deal_nodes(&mut OsRng).unwrap();
-        let venue_authority = venue::authority(&policy, &venue_nodes, &mut OsRng).unwrap();
-
-        // 1. Issue 100 securities to seller and 10_000 cash to buyer on the real DeFMI VM.
-        let sec_terms = IssuanceTerms {
-            asset_id: BASE_ASSET,
-            amount: 100,
-        };
-        let sec_issue = proof::draft_issue(
-            &policy,
-            vm_state.root(),
-            fresh_id(),
-            &sec_terms,
-            &[(100, &seller.payee(&policy))],
-            &mut OsRng,
-        )
-        .unwrap();
-        let sec_issue_refs: Vec<&NoteOpening> = sec_issue.outputs.iter().collect();
-        let sec_issue_proof =
-            proof::prove(&sec_issue.statement, Basis::Issue(&sec_terms), &[], &sec_issue_refs)
-                .unwrap();
-        commit_on_state(
-            &mut vm_state,
-            &authorizer,
-            &quorum_signers,
-            TransitionRequest::new(
-                sec_issue.statement,
-                BasisRequest::Issue { terms: sec_terms },
-                &sec_issue_proof,
-            ),
-            &sec_issue_proof,
-            START_TIME,
-        );
-        let sec_opening = sec_issue.outputs.into_iter().next().unwrap();
-
-        let cash_terms = IssuanceTerms {
-            asset_id: QUOTE_ASSET,
-            amount: 10_000,
-        };
-        let cash_issue = proof::draft_issue(
-            &policy,
-            vm_state.root(),
-            fresh_id(),
-            &cash_terms,
-            &[(10_000, &buyer.payee(&policy))],
-            &mut OsRng,
-        )
-        .unwrap();
-        let cash_issue_refs: Vec<&NoteOpening> = cash_issue.outputs.iter().collect();
-        let cash_issue_proof = proof::prove(
-            &cash_issue.statement,
-            Basis::Issue(&cash_terms),
-            &[],
-            &cash_issue_refs,
-        )
-        .unwrap();
-        commit_on_state(
-            &mut vm_state,
-            &authorizer,
-            &quorum_signers,
-            TransitionRequest::new(
-                cash_issue.statement,
-                BasisRequest::Issue { terms: cash_terms },
-                &cash_issue_proof,
-            ),
-            &cash_issue_proof,
-            START_TIME + 1,
-        );
-        let cash_opening = cash_issue.outputs.into_iter().next().unwrap();
-
-        // 2. Reserve 100 securities (seller) and 8_000 cash (buyer, with 2_000 change).
-        let window_notes = vm_state.research_pqc_notes.notes(0, 2).unwrap();
-        let window = Window {
-            start: 0,
-            commitments: window_notes.iter().map(|n| n.commitment).collect(),
-        };
-        let sec_res_id = fresh_id();
-        let sec_res_draft = proof::draft_reserve(
-            &policy,
-            vm_state.root(),
-            sec_res_id,
-            &window,
-            &[SpentNote {
-                opening: &sec_opening,
-                spending_key: &seller.key,
-                position: 0,
-            }],
-            &Escrow {
-                value: 100,
-                owner: seller.owner(&policy),
-                venue: venue_authority,
-                mandate: fresh_id(),
-                expires_at: START_TIME + 3600,
-            },
-            &[],
-            &mut OsRng,
-        )
-        .unwrap();
-        let sec_res_refs: Vec<&NoteOpening> = sec_res_draft.outputs.iter().collect();
-        let sec_res_proof = proof::prove(
-            &sec_res_draft.statement,
-            Basis::Transfer(&window),
-            &[SpentNote {
-                opening: &sec_opening,
-                spending_key: &seller.key,
-                position: 0,
-            }],
-            &sec_res_refs,
-        )
-        .unwrap();
-        commit_on_state(
-            &mut vm_state,
-            &authorizer,
-            &quorum_signers,
-            TransitionRequest::new(
-                sec_res_draft.statement,
-                BasisRequest::Transfer {
-                    window_start: 0,
-                    window_notes: 2,
-                },
-                &sec_res_proof,
-            ),
-            &sec_res_proof,
-            START_TIME + 2,
-        );
-        let sec_reserved_opening = sec_res_draft.outputs.into_iter().next().unwrap();
-
-        let cash_res_id = fresh_id();
-        let cash_res_draft = proof::draft_reserve(
-            &policy,
-            vm_state.root(),
-            cash_res_id,
-            &window,
-            &[SpentNote {
-                opening: &cash_opening,
-                spending_key: &buyer.key,
-                position: 1,
-            }],
-            &Escrow {
-                value: 8_000,
-                owner: buyer.owner(&policy),
-                venue: venue_authority,
-                mandate: fresh_id(),
-                expires_at: START_TIME + 3600,
-            },
-            &[(2_000, &buyer.payee(&policy))],
-            &mut OsRng,
-        )
-        .unwrap();
-        let cash_res_refs: Vec<&NoteOpening> = cash_res_draft.outputs.iter().collect();
-        let cash_res_proof = proof::prove(
-            &cash_res_draft.statement,
-            Basis::Transfer(&window),
-            &[SpentNote {
-                opening: &cash_opening,
-                spending_key: &buyer.key,
-                position: 1,
-            }],
-            &cash_res_refs,
-        )
-        .unwrap();
-        commit_on_state(
-            &mut vm_state,
-            &authorizer,
-            &quorum_signers,
-            TransitionRequest::new(
-                cash_res_draft.statement,
-                BasisRequest::Transfer {
-                    window_start: 0,
-                    window_notes: 2,
-                },
-                &cash_res_proof,
-            ),
-            &cash_res_proof,
-            START_TIME + 3,
-        );
-        let cash_reserved_opening = cash_res_draft.outputs.into_iter().next().unwrap();
-
-        // 3. Construct an agreed OCLOB matching round (slot 0: qty=25, price=104 => notional=2_600).
-        let (cluster, config, journal_path, _tmp) = dummy_cluster(&policy);
-        let coordinator_key = SigningKey::from_bytes(&[0x55; 64]);
-        let arriving_comm = OrderCommitment([0x77; 32]);
-        let resting_comm = OrderCommitment([0x66; 32]);
-        let mut ordering = OrderingCommittee::deterministic_for_demo().unwrap();
-        let cert = ordering
-            .certify("SEC-CASH", arriving_comm, START_TIME + 3600, START_TIME + 4)
-            .unwrap();
-        let plan = RoundPlan::sign(
-            cert,
-            vec![resting_comm],
-            START_TIME + 4,
-            START_TIME + 300,
-            &coordinator_key,
-        )
-        .unwrap();
-
-        let mut slots_vec = vec![
-            MpcSlotResult {
-                matched: false,
-                trade_price: 0,
-                trade_quantity: 0,
-            };
-            MAX_MATCH_SLOTS
-        ];
-        slots_vec[0] = MpcSlotResult {
-            matched: true,
-            trade_price: 104,
-            trade_quantity: 25,
-        };
-        let batch_result = MpcBatchResult {
-            slots: slots_vec,
-            arriving_remaining: 0,
-            public_levels: Some(Vec::new()),
-        };
-        let public_output_sha256 = [0xAB; 32];
-        let execution = AgreedRoundExecution {
-            result: batch_result.clone(),
-            receipts: vec![NodeExecutionReceipt {
-                version: 2,
-                party: 0,
-                round_id: plan.round_id,
-                generation: 1,
-                round_commitment: [0x12; 32],
-                program_sha256: [0x34; 32],
-                artifact_sha256: [0x56; 32],
-                private_parent_digest: [0x78; 32],
-                private_state_sha256: [0xCD; 32],
-                public_output_sha256,
-                result: batch_result,
-                depth_attestation: None,
-                execution_ms: 10,
-                signer: [0x01; 32],
-                signature: Vec::new(),
-            }],
-        };
-
-        // 4. Run the real producer -> persist into real encrypted MarketJournal -> reload.
-        let sec_res = vm_state
-            .research_pqc_notes
-            .reservation(&sec_res_id)
-            .unwrap()
-            .clone();
-        let cash_res = vm_state
-            .research_pqc_notes
-            .reservation(&cash_res_id)
-            .unwrap()
-            .clone();
-        let sec_shares = venue::deal_reservation(&sec_reserved_opening, &mut OsRng).unwrap();
-        let cash_shares = venue::deal_reservation(&cash_reserved_opening, &mut OsRng).unwrap();
-
-        // Mirror state for deterministic root-chaining during quorum approval of Begin/Chunk/Commit.
-        struct StateChainingAuthorizer<'a> {
-            state: State,
-            authorizer: &'a QuorumAuthorizer,
-            signers: &'a BTreeMap<String, GovernanceSigner>,
-            timestamp: u64,
-        }
-        impl PqcActionAuthorizer for StateChainingAuthorizer<'_> {
-            fn current_canonical_root(&mut self) -> Result<[u8; 32], String> {
-                Ok(self.state.root())
-            }
-            fn approve_action(
-                &mut self,
-                action: &Action,
-            ) -> Result<([u8; 32], QuorumApproval), String> {
-                let before = self.state.root();
-                let stmt = action.approval_statement()?;
-                let approval = self.authorizer.approve(stmt, before, self.signers)?;
-                let tx_bytes = action.encode(&approval, before)?;
-                self.state.apply(&tx_bytes, self.authorizer, self.timestamp)?;
-                Ok((before, approval))
-            }
-        }
-        let mut chaining = StateChainingAuthorizer {
-            state: vm_state.clone(),
-            authorizer: &authorizer,
-            signers: &quorum_signers,
-            timestamp: START_TIME + 4,
-        };
-        let produced = produce_pqc_round_settlement_bundle(
-            &policy,
-            BASE_ASSET,
-            QUOTE_ASSET,
-            &plan,
-            &execution,
-            &[0],
-            &venue_nodes,
-            &[PqcMatchedSlotInput {
-                slot: 0,
-                securities_reservation: &sec_res,
-                cash_reservation: &cash_res,
-                securities_shares: &sec_shares,
-                cash_shares: &cash_shares,
-                buyer_initial_reserve_amount: 8_000,
-            }],
-            &mut chaining,
-        )
-        .unwrap();
-
-        let journal =
-            MarketJournal::open(&journal_path, &[0x99; 32], &config, &cluster, true).unwrap();
-        let id = arriving_comm.hex();
-        let market_id = canonical_market_id(&BASE_ASSET, &QUOTE_ASSET);
-        journal
-            .save_pqc_settlement_bundle(
-                &id,
-                &produced.bundle,
-                &policy,
-                market_id,
-                plan.round_id,
-                public_output_sha256,
-                &[0],
-                START_TIME + 4,
-            )
-            .unwrap();
-
-        // 5. Reload from encrypted journal and execute EVERY payload on the real DeFMI VM state!
-        let reloaded: PqcRoundSettlementBundle = journal
-            .get(&format!("pqc-settlement:{id}"))
-            .unwrap()
-            .expect("journal must contain persisted PQC settlement bundle");
-        reloaded
-            .verify_all(&policy, market_id, plan.round_id, public_output_sha256, &[0])
-            .unwrap();
-
-        let slot_tx = &reloaded.slots[0];
-        let begin_env = TransactionEnvelope::new(BEGIN_METHOD, slot_tx.begin_params.clone())
-            .unwrap()
-            .encode()
-            .unwrap();
-        vm_state
-            .apply(&begin_env, &authorizer, START_TIME + 4)
-            .unwrap();
-        for chunk in &slot_tx.chunk_params {
-            let chunk_env = TransactionEnvelope::new(CHUNK_METHOD, chunk.clone())
-                .unwrap()
-                .encode()
-                .unwrap();
-            vm_state
-                .apply(&chunk_env, &authorizer, START_TIME + 4)
-                .unwrap();
-        }
-        let commit_env = TransactionEnvelope::new(COMMIT_METHOD, slot_tx.commit_params.clone())
-            .unwrap()
-            .encode()
-            .unwrap();
-        vm_state
-            .apply(&commit_env, &authorizer, START_TIME + 4)
-            .unwrap();
-
-        // 6. Query real DeFMI `pqcNoteReceipt` and verify statementDigest + proofSha512 + derived notes!
-        let receipt_resp = vm_state
-            .research_pqc_notes
-            .query(
-                "defmivm.pqcNoteReceipt",
-                &json!({ "operationId": slot_tx.operation_id_hex }),
-            )
-            .unwrap();
-        let receipt = receipt_resp.get("receipt").and_then(|r| r.as_object()).unwrap();
-        assert_eq!(
-            receipt.get("statementDigest").and_then(|v| v.as_str()),
-            Some(slot_tx.statement_digest_hex.as_str())
-        );
-        assert_eq!(
-            receipt.get("proofSha512").and_then(|v| v.as_str()),
-            Some(slot_tx.proof_sha512_hex.as_str())
-        );
-        // On-chain note list now contains the 2 fill proceeds notes (buyer securities=25, seller cash=2_600).
-        assert_eq!(vm_state.research_pqc_notes.note_count(), 5);
-        assert_eq!(
-            vm_state
-                .research_pqc_notes
-                .reservation(&sec_res_id)
-                .unwrap()
-                .head
-                .sequence,
-            1
-        );
-        assert_eq!(
-            vm_state
-                .research_pqc_notes
-                .reservation(&cash_res_id)
-                .unwrap()
-                .head
-                .sequence,
-            1
-        );
-    }
+/// Canonical receipt summary returned after all matched slots of a `PqcMode::On` round
+/// have been accepted on DeFMI and verified via `defmivm.pqcNoteReceipt`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PqcSettledSummary {
+    pub transaction_id: String,
+    pub block_id: String,
+    pub before_root: [u8; 32],
+    pub after_root: [u8; 32],
+    pub height: u64,
+    pub statement: [u8; 32],
 }
+
+fn poll_pqc_tx_accepted(
+    client: &dyn PqcDefmiRpc,
+    tx_id: &str,
+) -> Result<serde_json::Value, String> {
+    for _ in 0..120 {
+        let status = client.call("defmivm.txStatus", serde_json::json!({ "txID": tx_id }))?;
+        match status.get("status").and_then(|v| v.as_str()) {
+            Some("accepted") => return Ok(status),
+            Some("rejected") => {
+                return Err(format!(
+                    "DeFMI rejected PQC note transaction {tx_id}: {}",
+                    status
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unspecified")
+                ));
+            }
+            Some("pending" | "processing" | "unknown") => {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            other => {
+                return Err(format!(
+                    "DeFMI returned unexpected txStatus {other:?} for {tx_id}"
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "timed out waiting for DeFMI PQC tx {tx_id} acceptance"
+    ))
+}
+
+fn verify_pqc_note_receipt(
+    client: &dyn PqcDefmiRpc,
+    slot_tx: &PqcSlotSettlement,
+) -> Result<bool, String> {
+    let receipt_resp = client.call(
+        "defmivm.pqcNoteReceipt",
+        serde_json::json!({ "operationId": slot_tx.operation_id_hex }),
+    )?;
+    let Some(receipt_obj) = receipt_resp.get("receipt").filter(|r| r.is_object()) else {
+        return Ok(false);
+    };
+    let actual_stmt = receipt_obj
+        .get("statementDigest")
+        .and_then(|v| v.as_str())
+        .ok_or("DeFMI pqcNoteReceipt missing statementDigest")?;
+    if actual_stmt != slot_tx.statement_digest_hex {
+        return Err("DeFMI pqcNoteReceipt statementDigest mismatch".into());
+    }
+    let actual_proof = receipt_obj
+        .get("proofSha512")
+        .and_then(|v| v.as_str())
+        .ok_or("DeFMI pqcNoteReceipt missing proofSha512")?;
+    if actual_proof != slot_tx.proof_sha512_hex {
+        return Err("DeFMI pqcNoteReceipt proofSha512 mismatch".into());
+    }
+    Ok(true)
+}
+
+fn decode_status_root(status: &serde_json::Value, field: &str) -> Result<[u8; 32], String> {
+    let hex_str = status
+        .get(field)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("accepted txStatus missing {field}"))?;
+    let bytes = hex::decode(hex_str).map_err(|e| e.to_string())?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("accepted txStatus {field} is not 32 bytes"))
+}
+
+/// Submit every slot of a verified [`PqcRoundSettlementBundle`] over `client`, skipping any
+/// slot whose verified `pqcNoteReceipt` is already committed on-chain (crash-recovery safe).
+pub fn submit_pqc_round_transactions(
+    bundle: &PqcRoundSettlementBundle,
+    round_id: [u8; 32],
+    output: [u8; 32],
+    client: &dyn PqcDefmiRpc,
+) -> Result<PqcSettledSummary, String> {
+    use defmi_avalanche_vm::research_pqc_notes::{BEGIN_METHOD, COMMIT_METHOD};
+
+    let mut last_tx_id = String::new();
+    let mut last_block_id = String::new();
+    let mut last_height = 0u64;
+    let mut first_before_root = [0u8; 32];
+    let mut last_after_root = [0u8; 32];
+    let mut combined_stmt = Sha256::new();
+    combined_stmt.update(b"OCLOB:PQC-SETTLED-ROUND:v1");
+    combined_stmt.update(round_id);
+    combined_stmt.update(output);
+
+    for (idx, slot_tx) in bundle.slots.iter().enumerate() {
+        let (commit_tx_id, commit_status, begin_status) = if verify_pqc_note_receipt(client, slot_tx)?
+        {
+            let commit_env =
+                TransactionEnvelope::new(COMMIT_METHOD, slot_tx.commit_params.clone())?;
+            let commit_tx_id = commit_env.id()?.to_string();
+            let commit_status = poll_pqc_tx_accepted(client, &commit_tx_id)?;
+            let begin_status = if idx == 0 {
+                let begin_env =
+                    TransactionEnvelope::new(BEGIN_METHOD, slot_tx.begin_params.clone())?;
+                Some(poll_pqc_tx_accepted(client, &begin_env.id()?.to_string())?)
+            } else {
+                None
+            };
+            (commit_tx_id, commit_status, begin_status)
+        } else {
+            let begin_resp =
+                client.call("defmivm.issuePqcNoteBegin", slot_tx.begin_params.clone())?;
+            let begin_tx_id = begin_resp
+                .get("txID")
+                .and_then(|v| v.as_str())
+                .ok_or("defmivm.issuePqcNoteBegin missing txID")?;
+            let begin_status = poll_pqc_tx_accepted(client, begin_tx_id)?;
+            for chunk in &slot_tx.chunk_params {
+                let chunk_resp = client.call("defmivm.issuePqcNoteProofChunk", chunk.clone())?;
+                let chunk_tx_id = chunk_resp
+                    .get("txID")
+                    .and_then(|v| v.as_str())
+                    .ok_or("defmivm.issuePqcNoteProofChunk missing txID")?;
+                poll_pqc_tx_accepted(client, chunk_tx_id)?;
+            }
+            let commit_resp =
+                client.call("defmivm.issuePqcNoteCommit", slot_tx.commit_params.clone())?;
+            let commit_tx_id = commit_resp
+                .get("txID")
+                .and_then(|v| v.as_str())
+                .ok_or("defmivm.issuePqcNoteCommit missing txID")?
+                .to_owned();
+            let commit_status = poll_pqc_tx_accepted(client, &commit_tx_id)?;
+            if !verify_pqc_note_receipt(client, slot_tx)? {
+                return Err(format!(
+                    "DeFMI PQC note commit did not produce a verified receipt for operation {}",
+                    slot_tx.operation_id_hex
+                ));
+            }
+            (commit_tx_id, commit_status, Some(begin_status))
+        };
+
+        if idx == 0 {
+            if let Some(bs) = begin_status {
+                if let Ok(root) = decode_status_root(&bs, "beforeRoot") {
+                    first_before_root = root;
+                }
+            }
+        }
+        last_tx_id = commit_tx_id;
+        last_block_id = commit_status
+            .get("blockID")
+            .and_then(|v| v.as_str())
+            .ok_or("accepted txStatus missing blockID")?
+            .to_owned();
+        last_height = commit_status
+            .get("height")
+            .and_then(|v| v.as_u64())
+            .ok_or("accepted txStatus missing height")?;
+        last_after_root = decode_status_root(&commit_status, "afterRoot")?;
+        combined_stmt.update(slot_tx.statement_digest()?.as_bytes());
+    }
+
+    Ok(PqcSettledSummary {
+        transaction_id: last_tx_id,
+        block_id: last_block_id,
+        before_root: first_before_root,
+        after_root: last_after_root,
+        height: last_height,
+        statement: combined_stmt.finalize().into(),
+    })
+}
+
+#[cfg(test)]
+#[path = "pqc_producer_tests.rs"]
+mod tests;

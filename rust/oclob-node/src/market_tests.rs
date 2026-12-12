@@ -529,6 +529,8 @@ fn unplanned_votes_do_not_advance_the_head_or_run_over_a_full_legacy_book() {
         journal: journal.clone(),
         committee: vec![],
         issuer: vec![],
+        pqc_provider: None,
+        pqc_rpc: None,
     };
     assert!(!runtime.pump().unwrap());
     assert_eq!(

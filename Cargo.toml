@@ -21,11 +21,11 @@ license = "MIT"
 rust-version = "1.89"
 
 [workspace.dependencies]
-defmi-avalanche-vm = { git = "https://github.com/zkFMI/defmi.git", rev = "fb7c53f5ce6043d97c9841f88eede7b44789b7e6" }
+defmi-avalanche-vm = { git = "https://github.com/zkFMI/defmi.git", rev = "86160d1b095ea6c058db927d2db7f659b125d73a" }
 zkfmi-crypto = { git = "https://github.com/zkFMI/zkfmi-crypto.git", rev = "a7b96a43909fdf548fa935ea8f9cbee942b1a958" }
-zkfmi-measure = { git = "https://github.com/zkFMI/zkpi.git", rev = "df6f22efe0e7a9c1a27003b35ba922de5452e71b" }
-qomm-audit = { git = "https://github.com/zkFMI/zkpi.git", rev = "df6f22efe0e7a9c1a27003b35ba922de5452e71b" }
-qomm-dsl = { git = "https://github.com/zkFMI/zkpi.git", rev = "df6f22efe0e7a9c1a27003b35ba922de5452e71b" }
+zkfmi-measure = { git = "https://github.com/zkFMI/zkpi.git", rev = "2bc6d716403995adf623c19b1fab11b103760e6c" }
+qomm-audit = { git = "https://github.com/zkFMI/zkpi.git", rev = "2bc6d716403995adf623c19b1fab11b103760e6c" }
+qomm-dsl = { git = "https://github.com/zkFMI/zkpi.git", rev = "2bc6d716403995adf623c19b1fab11b103760e6c" }
 curve25519-dalek = { version = "4.1.3", features = ["rand_core", "digest"] }
 base64 = "0.22.1"
 ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
@@ -56,13 +56,13 @@ oclob-service = { path = "rust/oclob-service" }
 # exports cryptographically-random Shamir input generation.
 # Update these revisions only together with the protocol compatibility tests.
 dekyx-core = { git = "https://github.com/zkFMI/dekyx.git", rev = "1989f7602022e00c7d2695d0aaeff068e5c540ac" }
-qomm-mpc = { git = "https://github.com/zkFMI/zkpi.git", rev = "df6f22efe0e7a9c1a27003b35ba922de5452e71b" }
-defmi = { git = "https://github.com/zkFMI/defmi.git", rev = "fb7c53f5ce6043d97c9841f88eede7b44789b7e6" }
-zkpi-proofs = { git = "https://github.com/zkFMI/zkpi.git", rev = "df6f22efe0e7a9c1a27003b35ba922de5452e71b" }
-zkpi-committee = { git = "https://github.com/zkFMI/zkpi.git", rev = "df6f22efe0e7a9c1a27003b35ba922de5452e71b" }
-zkfmi-zk = { git = "https://github.com/zkFMI/zkpi.git", rev = "df6f22efe0e7a9c1a27003b35ba922de5452e71b" }
-zkpi = { git = "https://github.com/zkFMI/zkpi.git", rev = "df6f22efe0e7a9c1a27003b35ba922de5452e71b" }
-zkpi-defmi-sdk = { git = "https://github.com/zkFMI/defmi.git", rev = "fb7c53f5ce6043d97c9841f88eede7b44789b7e6" }
+qomm-mpc = { git = "https://github.com/zkFMI/zkpi.git", rev = "2bc6d716403995adf623c19b1fab11b103760e6c" }
+defmi = { git = "https://github.com/zkFMI/defmi.git", rev = "86160d1b095ea6c058db927d2db7f659b125d73a" }
+zkpi-proofs = { git = "https://github.com/zkFMI/zkpi.git", rev = "2bc6d716403995adf623c19b1fab11b103760e6c" }
+zkpi-committee = { git = "https://github.com/zkFMI/zkpi.git", rev = "2bc6d716403995adf623c19b1fab11b103760e6c" }
+zkfmi-zk = { git = "https://github.com/zkFMI/zkpi.git", rev = "2bc6d716403995adf623c19b1fab11b103760e6c" }
+zkpi = { git = "https://github.com/zkFMI/zkpi.git", rev = "2bc6d716403995adf623c19b1fab11b103760e6c" }
+zkpi-defmi-sdk = { git = "https://github.com/zkFMI/defmi.git", rev = "86160d1b095ea6c058db927d2db7f659b125d73a" }
 
 [profile.release]
 lto = "thin"
