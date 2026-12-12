@@ -25,7 +25,9 @@ thiserror.workspace = true
 zkpi.workspace = true
 qomm-mpc.workspace = true
 zkpi-committee.workspace = true
-defmi.workspace = true
+defmi = { workspace = true, features = ["pqc-notes-research"] }
+defmi-avalanche-vm.workspace = true
+rand_core.workspace = true
 zkpi-proofs.workspace = true
 zkfmi-zk.workspace = true
 curve25519-dalek.workspace = true

@@ -10,8 +10,10 @@
 //!   3. `remaining_reserve == initial_reserve - notional` with zero borrow
 //!      (`initial_reserve >= quantity * price`).
 
+use defmi::pqc_notes::{Digest512, Operation};
+use defmi_avalanche_vm::research_pqc_notes::{OperationRef, ProofChunk, TransitionRequest};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use zkfmi_crypto::{
     commitment::{HashCommitment, OPENING_SALT_BYTES},
     mode::{DeploymentCryptoPolicy, ProofSecurity},
@@ -63,11 +65,61 @@ pub fn canonical_match_id(round_id: [u8; 32], slot: usize, public_output_sha256:
 pub struct PqcSlotSettlement {
     pub slot: usize,
     pub operation_id_hex: String,
-    pub statement_digest: [u8; 32],
+    pub statement_digest_hex: String,
+    pub proof_sha512_hex: String,
     pub proof: PqcMatchSettlementProof,
     pub begin_params: serde_json::Value,
     pub chunk_params: Vec<serde_json::Value>,
     pub commit_params: serde_json::Value,
+}
+
+impl PqcSlotSettlement {
+    /// Decode `statement_digest_hex` as a canonical non-zero 64-byte `Digest512`.
+    pub fn statement_digest(&self) -> Result<Digest512, String> {
+        parse_digest512_hex(&self.statement_digest_hex, "statement_digest_hex")
+    }
+
+    /// Decode `operation_id_hex` as a canonical non-zero 64-byte `Digest512`.
+    pub fn operation_id(&self) -> Result<Digest512, String> {
+        parse_digest512_hex(&self.operation_id_hex, "operation_id_hex")
+    }
+
+    /// Decode `proof_sha512_hex` as a canonical non-zero 64-byte `Digest512`.
+    pub fn proof_sha512(&self) -> Result<Digest512, String> {
+        parse_digest512_hex(&self.proof_sha512_hex, "proof_sha512_hex")
+    }
+}
+
+fn parse_digest512_hex(value: &str, label: &str) -> Result<Digest512, String> {
+    if value.len() != 128
+        || value
+            .bytes()
+            .any(|b| !b.is_ascii_digit() && !(b'a'..=b'f').contains(&b))
+    {
+        return Err(format!("{label} must be 128 lowercase hex characters"));
+    }
+    let bytes = hex::decode(value).map_err(|_| format!("{label} invalid hex"))?;
+    let arr: [u8; 64] = bytes
+        .try_into()
+        .map_err(|_| format!("{label} must be 64 bytes"))?;
+    if arr == [0u8; 64] {
+        return Err(format!("{label} must be non-zero"));
+    }
+    Ok(Digest512::from_bytes(arr))
+}
+
+fn require_signed_rpc_envelope(params: &serde_json::Value, label: &str) -> Result<(), String> {
+    if !params.get("approval").is_some_and(serde_json::Value::is_object) {
+        return Err(format!("{label} missing quorum approval object"));
+    }
+    let root = params
+        .get("expectedBeforeRoot")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("{label} missing expectedBeforeRoot"))?;
+    if root.len() != 64 || hex::decode(root).is_err() {
+        return Err(format!("{label} has invalid expectedBeforeRoot"));
+    }
+    Ok(())
 }
 
 /// Durable journal record carrying all matched slots' PQC proofs and DeFMI
@@ -82,7 +134,8 @@ pub struct PqcRoundSettlementBundle {
 
 impl PqcRoundSettlementBundle {
     /// Verify that every matched slot carries a valid single-circuit VOLE-in-the-head
-    /// settlement proof bound to `expected_policy`, `market_id`, `(round_id, slot, output)`.
+    /// settlement proof bound to `expected_policy`, `market_id`, `(round_id, slot, output)`
+    /// AND authentic, consistent `defmivm.issuePqcNote{Begin,ProofChunk,Commit}` payloads.
     pub fn verify_all(
         &self,
         expected_policy: &DeploymentCryptoPolicy,
@@ -99,34 +152,89 @@ impl PqcRoundSettlementBundle {
             return Err("PQC round settlement bundle differs from agreed matching round".into());
         }
         for (entry, expected_slot) in self.slots.iter().zip(expected_slots) {
-            if entry.slot != *expected_slot
-                || entry.operation_id_hex.is_empty()
-                || entry.statement_digest == [0u8; 32]
-            {
-                return Err("PQC slot settlement metadata does not match agreed slot".into());
+            if entry.slot != *expected_slot {
+                return Err("PQC slot settlement index does not match agreed slot".into());
             }
-            // Bind DeFMI begin/chunk/commit RPC payloads to the slot's operation_id_hex.
-            let begin_op = entry
+            let op_id = entry.operation_id()?;
+            let stmt_digest = entry.statement_digest()?;
+            let proof_sha512 = entry.proof_sha512()?;
+
+            // 1. Validate Begin payload using SSOT `TransitionRequest` schema.
+            require_signed_rpc_envelope(&entry.begin_params, "begin_params")?;
+            let transition_val = entry
                 .begin_params
-                .get("request")
-                .and_then(|r| r.get("statement"))
-                .and_then(|s| s.get("operationId"))
-                .and_then(|v| v.as_str());
-            let commit_op = entry
-                .commit_params
-                .get("operationId")
-                .and_then(|v| v.as_str());
-            if begin_op != Some(entry.operation_id_hex.as_str())
-                || commit_op != Some(entry.operation_id_hex.as_str())
-                || entry.chunk_params.iter().any(|c| {
-                    c.get("operationId").and_then(|v| v.as_str())
-                        != Some(entry.operation_id_hex.as_str())
-                })
+                .get("transition")
+                .ok_or("begin_params missing transition payload")?;
+            let transition: TransitionRequest = serde_json::from_value(transition_val.clone())
+                .map_err(|e| format!("begin_params transition schema invalid: {e}"))?;
+            transition
+                .statement
+                .policy
+                .require_same(expected_policy)
+                .map_err(|_| "begin_params transition policy mismatch".to_owned())?;
+            if transition.statement.operation_id != op_id
+                || transition.proof_sha512 != proof_sha512
+                || transition.statement.digest()? != stmt_digest
             {
                 return Err(
-                    "PQC slot DeFMI RPC payloads are not bound to slot operation_id_hex".into(),
+                    "begin_params transition metadata does not match slot operation/statement/proof digests".into(),
                 );
             }
+            let expected_slot_u16 = u16::try_from(*expected_slot)
+                .map_err(|_| "matched slot exceeds u16 range".to_owned())?;
+            match &transition.statement.operation {
+                Operation::Fill {
+                    round_id,
+                    slot,
+                    public_output_digest,
+                    ..
+                } if *round_id == expected_round_id
+                    && *slot == expected_slot_u16
+                    && *public_output_digest == expected_output => {}
+                _ => {
+                    return Err(
+                        "begin_params transition operation is not bound to agreed OCLOB Fill round/slot/output".into(),
+                    );
+                }
+            }
+
+            // 2. Validate Chunk payloads using SSOT `ProofChunk` schema + full SHA-512 check.
+            if entry.chunk_params.is_empty() {
+                return Err("PQC slot settlement must carry at least one proof chunk".into());
+            }
+            let mut reassembled = Vec::with_capacity(transition.proof_len as usize);
+            for (idx, chunk_val) in entry.chunk_params.iter().enumerate() {
+                require_signed_rpc_envelope(chunk_val, "chunk_params")?;
+                let chunk_body = chunk_val
+                    .get("chunk")
+                    .ok_or("chunk_params missing chunk payload")?;
+                let chunk: ProofChunk = serde_json::from_value(chunk_body.clone())
+                    .map_err(|e| format!("chunk_params[{idx}] schema invalid: {e}"))?;
+                if chunk.operation_id != op_id || chunk.index != idx as u32 {
+                    return Err(format!(
+                        "chunk_params[{idx}] operationId or index mismatch"
+                    ));
+                }
+                reassembled.extend_from_slice(&chunk.data);
+            }
+            let actual_sha512 = Digest512::from_bytes(Sha512::digest(&reassembled).into());
+            if reassembled.len() as u64 != transition.proof_len || actual_sha512 != proof_sha512 {
+                return Err("chunk_params reassembled proof length or SHA-512 mismatch".into());
+            }
+
+            // 3. Validate Commit payload using SSOT `OperationRef` schema.
+            require_signed_rpc_envelope(&entry.commit_params, "commit_params")?;
+            let commit_body = entry
+                .commit_params
+                .get("commit")
+                .ok_or("commit_params missing commit payload")?;
+            let commit_ref: OperationRef = serde_json::from_value(commit_body.clone())
+                .map_err(|e| format!("commit_params schema invalid: {e}"))?;
+            if commit_ref.operation_id != op_id {
+                return Err("commit_params operationId mismatch".into());
+            }
+
+            // 4. Verify the slot's single-circuit VOLE-in-the-head settlement proof.
             let expected_match_id = canonical_match_id(expected_round_id, *expected_slot, expected_output);
             let binding = MatchSettlementBinding {
                 market_id,

@@ -302,6 +302,56 @@ impl NativeMarketRuntime {
         proof.verify(&self.config.deployment_crypto_policy, binding)
     }
 
+    /// Produce, verify, and durably persist `pqc-settlement:{id}` into `self.journal`
+    /// from an agreed `PqcMode::On` matching round so `settle_pqc` can submit it to DeFMI.
+    #[allow(clippy::too_many_arguments)]
+    pub fn produce_pqc_settlement_bundle(
+        &self,
+        id: &str,
+        plan: &RoundPlan,
+        execution: &AgreedRoundExecution,
+        slots: &[usize],
+        venue_nodes: &[defmi::pqc_notes::venue::Node],
+        slot_inputs: &[crate::pqc_producer::PqcMatchedSlotInput<'_>],
+        action_authorizer: &mut impl crate::pqc_producer::PqcActionAuthorizer,
+    ) -> Result<crate::pqc_producer::PqcProducedRound, String> {
+        crate::deployment_policy::require_same(
+            &self.cluster.deployment_crypto_policy,
+            &self.config.deployment_crypto_policy,
+        )?;
+        let produced = crate::pqc_producer::produce_pqc_round_settlement_bundle(
+            &self.config.deployment_crypto_policy,
+            self.config.base_asset,
+            self.config.quote_asset,
+            plan,
+            execution,
+            slots,
+            venue_nodes,
+            slot_inputs,
+            action_authorizer,
+        )?;
+        let output = execution
+            .receipts
+            .first()
+            .ok_or("market execution has no node receipts")?
+            .public_output_sha256;
+        let market_id = crate::pqc_settlement::canonical_market_id(
+            &self.config.base_asset,
+            &self.config.quote_asset,
+        );
+        self.journal.save_pqc_settlement_bundle(
+            id,
+            &produced.bundle,
+            &self.config.deployment_crypto_policy,
+            market_id,
+            plan.round_id,
+            output,
+            slots,
+            now()?,
+        )?;
+        Ok(produced)
+    }
+
     /// End-to-end `PqcMode::On` settlement path: verifies every matched slot's single-circuit
     /// VOLE-in-the-head settlement proof against canonical `(policy, market_id, round_id, slot,
     /// output)`, submits the real DeFMI PQC note lifecycle RPCs
@@ -444,13 +494,19 @@ impl NativeMarketRuntime {
                                 slot_tx.operation_id_hex
                             )
                         })?;
-                    let expected_stmt_hex = hex::encode(slot_tx.statement_digest);
-                    if let Some(actual_stmt) =
-                        receipt_obj.get("statementDigest").and_then(|v| v.as_str())
-                    {
-                        if !actual_stmt.eq_ignore_ascii_case(&expected_stmt_hex) {
-                            return Err("DeFMI pqcNoteReceipt statementDigest mismatch".into());
-                        }
+                    let actual_stmt = receipt_obj
+                        .get("statementDigest")
+                        .and_then(|v| v.as_str())
+                        .ok_or("DeFMI pqcNoteReceipt missing statementDigest")?;
+                    if actual_stmt != slot_tx.statement_digest_hex {
+                        return Err("DeFMI pqcNoteReceipt statementDigest mismatch".into());
+                    }
+                    let actual_proof = receipt_obj
+                        .get("proofSha512")
+                        .and_then(|v| v.as_str())
+                        .ok_or("DeFMI pqcNoteReceipt missing proofSha512")?;
+                    if actual_proof != slot_tx.proof_sha512_hex {
+                        return Err("DeFMI pqcNoteReceipt proofSha512 mismatch".into());
                     }
                     last_tx_id = commit_tx_id.to_owned();
                     last_block_id = commit_status
@@ -471,7 +527,7 @@ impl NativeMarketRuntime {
                         return Err("accepted txStatus afterRoot is not 32 bytes".into());
                     }
                     last_after_root.copy_from_slice(&after_bytes);
-                    combined_stmt.update(slot_tx.statement_digest);
+                    combined_stmt.update(slot_tx.statement_digest()?.as_bytes());
                 }
                 let record = Settled {
                     transaction_id: last_tx_id,

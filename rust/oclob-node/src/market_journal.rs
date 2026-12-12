@@ -176,6 +176,24 @@ impl MarketJournal {
         self.require_next_certificate(&plan.ordering_certificate)?;
         self.put(&key, plan, now, u64::MAX)
     }
+
+    /// Verify and durably persist a `PqcMode::On` settlement bundle at `pqc-settlement:{id}`.
+    /// Fails closed if any slot proof or DeFMI `Begin`/`Chunk`/`Commit` payload is invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_pqc_settlement_bundle(
+        &self,
+        id: &str,
+        bundle: &crate::pqc_settlement::PqcRoundSettlementBundle,
+        expected_policy: &zkfmi_crypto::mode::DeploymentCryptoPolicy,
+        market_id: [u8; 32],
+        round_id: [u8; 32],
+        output: [u8; 32],
+        slots: &[usize],
+        at: u64,
+    ) -> Result<crate::pqc_settlement::PqcRoundSettlementBundle, String> {
+        bundle.verify_all(expected_policy, market_id, round_id, output, slots)?;
+        self.put(&format!("pqc-settlement:{id}"), bundle, at, u64::MAX)
+    }
     pub fn put<T: Serialize + DeserializeOwned>(
         &self,
         id: &str,
