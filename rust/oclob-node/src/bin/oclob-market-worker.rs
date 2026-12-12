@@ -125,6 +125,12 @@ fn run() -> Result<(), String> {
                 )
                     as Arc<dyn oclob_node::pqc_producer::PqcSettlementProvider>)
             }
+            None if config.deployment_crypto_policy.mode == zkfmi_crypto::mode::PqcMode::On => {
+                return Err(
+                    "PqcMode::On requires OCLOB_PQC_PRODUCER_URL and OCLOB_PQC_PRODUCER_CERT_SHA256"
+                        .into(),
+                );
+            }
             None => None,
         };
     let pqc_rpc: Option<Arc<dyn oclob_node::pqc_producer::PqcDefmiRpc>> =
@@ -149,6 +155,12 @@ fn run() -> Result<(), String> {
                         oclob_node::pqc_producer::MAX_DEFMI_RPC_RESPONSE_BYTES,
                     )?,
                 ) as Arc<dyn oclob_node::pqc_producer::PqcDefmiRpc>)
+            }
+            None if config.deployment_crypto_policy.mode == zkfmi_crypto::mode::PqcMode::On => {
+                return Err(
+                    "PqcMode::On requires OCLOB_PQC_DEFMI_RPC_URL and OCLOB_PQC_DEFMI_RPC_CERT_SHA256"
+                        .into(),
+                );
             }
             None => None,
         };

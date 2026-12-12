@@ -332,10 +332,10 @@ pub struct PqcSettledSummary {
     pub statement: [u8; 32],
 }
 
-struct VerifiedReceiptEnvelope {
-    state_root: [u8; 32],
-    accepted_height: u64,
-    block_id: String,
+struct VerifiedCommitReceipt {
+    committed_height: u64,
+    committed_tx_id: Option<String>,
+    committed_before_root: Option<[u8; 32]>,
 }
 
 fn decode_hex_root(value: &Value, field: &str) -> Result<[u8; 32], String> {
@@ -349,9 +349,23 @@ fn decode_hex_root(value: &Value, field: &str) -> Result<[u8; 32], String> {
         .map_err(|_| format!("DeFMI response {field} is not 32 bytes"))
 }
 
+fn decode_optional_hex_root(value: &serde_json::Map<String, Value>, field: &str) -> Result<Option<[u8; 32]>, String> {
+    let Some(hex_str) = value.get(field).and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let bytes = hex::decode(hex_str).map_err(|e| e.to_string())?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| format!("DeFMI receipt {field} is not 32 bytes"))?;
+    Ok(Some(arr))
+}
+
 fn poll_pqc_tx_accepted(client: &dyn PqcDefmiRpc, tx_id: &str) -> Result<Value, String> {
     for _ in 0..120 {
-        let status = client.call("defmivm.txStatus", json!({ "txID": tx_id }))?;
+        let status = client.call(
+            "defmivm.txStatus",
+            json!({ "txID": tx_id, "includeBlockDetails": true }),
+        )?;
         match status.get("status").and_then(Value::as_str) {
             Some("accepted") => return Ok(status),
             Some("rejected") => {
@@ -378,26 +392,26 @@ fn poll_pqc_tx_accepted(client: &dyn PqcDefmiRpc, tx_id: &str) -> Result<Value, 
     ))
 }
 
-/// Query real DeFMI VM `defmivm.pqcNoteReceipt` envelope (`stateRoot`, `acceptedHeight`,
-/// `blockID`, `result.receipt`) and verify `statementDigest` + `proofSha512`.
+/// Query real DeFMI VM `defmivm.pqcNoteReceipt` (`result.receipt`) and verify
+/// `statementDigest` + `proofSha512`. Extracts ONLY commit-specific receipt metadata
+/// (`committedHeight`, `committedTxId`, `committedBeforeRoot`) and never repurposes
+/// the RPC envelope's current chain-tip `acceptedHeight`/`blockID`/`stateRoot`.
 fn query_verified_pqc_receipt(
     client: &dyn PqcDefmiRpc,
     slot_tx: &PqcSlotSettlement,
-) -> Result<Option<VerifiedReceiptEnvelope>, String> {
+) -> Result<Option<VerifiedCommitReceipt>, String> {
     let resp = client.call(
         "defmivm.pqcNoteReceipt",
         json!({ "operationId": slot_tx.operation_id_hex }),
     )?;
-    let state_root = decode_hex_root(&resp, "stateRoot")?;
-    let accepted_height = resp
-        .get("acceptedHeight")
-        .and_then(Value::as_u64)
-        .ok_or("defmivm.pqcNoteReceipt missing acceptedHeight")?;
-    let block_id = resp
-        .get("blockID")
-        .and_then(Value::as_str)
-        .ok_or("defmivm.pqcNoteReceipt missing blockID")?
-        .to_owned();
+    // Validate envelope structure without repurposing tip metadata for commit finality.
+    let _ = decode_hex_root(&resp, "stateRoot")?;
+    if resp.get("acceptedHeight").and_then(Value::as_u64).is_none() {
+        return Err("defmivm.pqcNoteReceipt missing acceptedHeight".into());
+    }
+    if resp.get("blockID").and_then(Value::as_str).is_none() {
+        return Err("defmivm.pqcNoteReceipt missing blockID".into());
+    }
     let result_obj = resp
         .get("result")
         .and_then(Value::as_object)
@@ -419,10 +433,20 @@ fn query_verified_pqc_receipt(
     if actual_proof != slot_tx.proof_sha512_hex {
         return Err("DeFMI pqcNoteReceipt proofSha512 mismatch".into());
     }
-    Ok(Some(VerifiedReceiptEnvelope {
-        state_root,
-        accepted_height,
-        block_id,
+    let committed_height = receipt_obj
+        .get("committedHeight")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let committed_tx_id = receipt_obj
+        .get("committedTxId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let committed_before_root = decode_optional_hex_root(receipt_obj, "committedBeforeRoot")?;
+    Ok(Some(VerifiedCommitReceipt {
+        committed_height,
+        committed_tx_id,
+        committed_before_root,
     }))
 }
 
@@ -562,25 +586,48 @@ pub fn submit_pqc_round_transactions(
                 } else if let Ok(root) = decode_hex_root(&slot_tx.begin_params, "expectedBeforeRoot")
                 {
                     first_before_root = root;
+                } else if let Some(root) = receipt_env.committed_before_root {
+                    first_before_root = root;
                 }
             } else if let Ok(root) = decode_hex_root(&slot_tx.begin_params, "expectedBeforeRoot") {
                 first_before_root = root;
+            } else if let Some(root) = receipt_env.committed_before_root {
+                first_before_root = root;
             }
         }
+        if let Some(ref receipt_tx) = receipt_env.committed_tx_id {
+            if receipt_tx != &commit_tx_id {
+                return Err(format!(
+                    "DeFMI pqcNoteReceipt committedTxId {receipt_tx} disagrees with commit tx {commit_tx_id}"
+                ));
+            }
+        }
+        let tx_height = commit_status.get("height").and_then(Value::as_u64);
+        if let (Some(h), ch) = (tx_height, receipt_env.committed_height) {
+            if ch > 0 && h != ch {
+                return Err(format!(
+                    "DeFMI txStatus height {h} disagrees with pqcNoteReceipt committedHeight {ch}"
+                ));
+            }
+        }
+        last_height = tx_height
+            .or_else(|| (receipt_env.committed_height > 0).then_some(receipt_env.committed_height))
+            .ok_or_else(|| {
+                format!(
+                    "DeFMI commit for operation {} has neither txStatus.height nor pqcNoteReceipt.committedHeight",
+                    slot_tx.operation_id_hex
+                )
+            })?;
         last_tx_id = commit_tx_id;
-        // Prefer exact commit receipt fields when present; fall back to the authoritative
-        // `pqcNoteReceipt` envelope on state-synced validators that omit historical block details.
+        // Record exact commit blockID/afterRoot when available; on state-synced validators
+        // that omit historical block details, never substitute the current chain tip's
+        // blockID or stateRoot as the historical commit's finality values.
         last_block_id = commit_status
             .get("blockID")
             .and_then(Value::as_str)
             .map(str::to_owned)
-            .unwrap_or(receipt_env.block_id);
-        last_height = commit_status
-            .get("height")
-            .and_then(Value::as_u64)
-            .unwrap_or(receipt_env.accepted_height);
-        last_after_root =
-            decode_hex_root(&commit_status, "afterRoot").unwrap_or(receipt_env.state_root);
+            .unwrap_or_else(|| format!("state-synced:height:{last_height}:tx:{last_tx_id}"));
+        last_after_root = decode_hex_root(&commit_status, "afterRoot").unwrap_or([0u8; 32]);
         combined_stmt.update(slot_tx.statement_digest()?.as_bytes());
     }
 

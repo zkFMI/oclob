@@ -459,24 +459,10 @@ impl NativeMarketRuntime {
             .first()
             .ok_or("market execution has no node receipts")?
             .public_output_sha256;
-        let settled = if let Some(rpc) = &self.pqc_rpc {
-            self.settle_pqc_transactions(id, plan, execution, slots, rpc.as_ref())?
-        } else {
-            let proof_tls = client_ssl_context(
-                &self.coordinator.tls_certificate,
-                &self.coordinator.tls_private_key,
-                &self.coordinator.tls_ca,
-            )?;
-            let private = PrivateAdmissionClient::new(
-                "oclob-defmi",
-                9443,
-                "oclob-defmi",
-                proof_tls,
-                Duration::from_secs(120),
-            )?;
-            let rpc = crate::pqc_producer::AvalanchePqcDefmiRpc::new(private.chain()?);
-            self.settle_pqc_transactions(id, plan, execution, slots, &rpc)?
-        };
+        let rpc = self.pqc_rpc.as_deref().ok_or_else(|| {
+            "PqcMode::On requires a pinned PQ-mTLS DeFMI RPC client (OCLOB_PQC_DEFMI_RPC_URL + OCLOB_PQC_DEFMI_RPC_CERT_SHA256)".to_owned()
+        })?;
+        let settled = self.settle_pqc_transactions(id, plan, execution, slots, rpc)?;
         let settlement_tls = client_tls_context(
             &self.settlement.tls_certificate,
             &self.settlement.tls_private_key,

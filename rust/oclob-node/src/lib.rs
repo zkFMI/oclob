@@ -24,6 +24,7 @@ pub mod native_admission;
 pub mod native_finality;
 pub mod native_lifecycle;
 pub mod native_wallet;
+pub mod pqc_distributed_service;
 pub mod pqc_producer;
 pub mod pqc_producer_server;
 pub mod pqc_rpc;

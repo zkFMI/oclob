@@ -7,6 +7,10 @@ use crate::network::{
     ClientIdentityConfig, ClusterNodePublic, ClusterPublicConfig, certificate_fingerprint,
     client_tls_context, server_tls_context,
 };
+use crate::pqc_distributed_service::{
+    DistributedPqcProducerCoordinator, ENROLL_SHARE_METHOD, PqcPeerIdentityFile,
+    PqcVenuePeerService, REGISTER_SLOT_RESERVATIONS_METHOD, RemotePqcPeerConfig,
+};
 use crate::pqc_producer_server::PinnedTlsJsonRpcServer;
 use crate::pqc_rpc::decode_http_body;
 use defmi::facility::QuorumAuthorizer;
@@ -260,28 +264,6 @@ fn commit_on_state(
     }
     apply(state, Action::Commit(op));
     assert!(state.research_pqc_notes.receipt(&op).is_some());
-}
-
-struct StateChainingAuthorizer<'a> {
-    state: State,
-    authorizer: &'a QuorumAuthorizer,
-    signers: &'a BTreeMap<String, GovernanceSigner>,
-    timestamp: u64,
-}
-
-impl PqcActionAuthorizer for StateChainingAuthorizer<'_> {
-    fn current_canonical_root(&mut self) -> Result<[u8; 32], String> {
-        Ok(self.state.root())
-    }
-
-    fn approve_action(&mut self, action: &Action) -> Result<([u8; 32], QuorumApproval), String> {
-        let before = self.state.root();
-        let stmt = action.approval_statement()?;
-        let approval = self.authorizer.approve(stmt, before, self.signers)?;
-        let tx_bytes = action.encode(&approval, before)?;
-        self.state.apply(&tx_bytes, self.authorizer, self.timestamp)?;
-        Ok((before, approval))
-    }
 }
 
 fn dummy_cluster(
@@ -622,76 +604,163 @@ fn pqc_distributed_7node_pinned_mtls_multislot_and_recovery_e2e() {
     let cash0_shares = venue::deal_reservation(&cash0_res_open, &mut OsRng).unwrap();
     let cash1_shares = venue::deal_reservation(&cash1_res_open, &mut OsRng).unwrap();
 
+    // 3. Start 7 INDEPENDENT remote PqcVenuePeerService instances (each holding ONLY its own
+    //    venue::Node, its own HybridSigner, and its own 0600 share dir!) + 1 STATELESS
+    //    DistributedPqcProducerCoordinator (holding ZERO shares and ZERO venue node keys!).
+    let client_ssl = client_tls_context(&pki.client_cert, &pki.client_key, &pki.ca_path).unwrap();
+    let mut peer_services = Vec::with_capacity(7);
+    let mut remote_peer_configs = Vec::with_capacity(7);
+    for (idx, dist_node) in dist_nodes.into_iter().enumerate() {
+        let id_path = tmp_dir.0.join(format!("peer-{idx}-identity.json"));
+        let mut ed_seed = [0u8; 32];
+        let mut ml_seed = [0u8; 32];
+        OsRng.fill_bytes(&mut ed_seed);
+        OsRng.fill_bytes(&mut ml_seed);
+        PqcPeerIdentityFile::from_node_and_seeds(
+            idx,
+            &dist_node.venue_node,
+            &ed_seed,
+            &ml_seed,
+        )
+        .write_secure(&id_path)
+        .unwrap();
+        let (loaded_idx, loaded_node, loaded_signer) = PqcPeerIdentityFile::read_secure(&id_path)
+            .unwrap()
+            .into_node_and_signer()
+            .unwrap();
+        assert_eq!(loaded_idx, idx);
+
+        let peer_tls = server_tls_context(
+            pki.producer_cert.to_str().unwrap(),
+            pki.producer_key.to_str().unwrap(),
+            pki.ca_path.to_str().unwrap(),
+        )
+        .unwrap();
+        let peer_srv = PqcVenuePeerService::start(
+            policy.clone(),
+            loaded_idx,
+            loaded_node,
+            loaded_signer,
+            tmp_dir.0.join(format!("peer-{idx}-shares")),
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            peer_tls,
+            pki.client_pin,
+            Duration::from_secs(300),
+        )
+        .unwrap();
+        // Enroll ONLY peer `idx`'s shares onto peer `idx` over pinned PQ-mTLS.
+        let enroll_client = PinnedTlsJsonRpcClient::new(
+            &peer_srv.rpc_url("localhost"),
+            client_ssl.clone(),
+            pki.producer_pin,
+            Duration::from_secs(30),
+            MAX_DEFMI_RPC_RESPONSE_BYTES,
+        )
+        .unwrap();
+        for (res_id, share) in [
+            (sec0_id, &sec0_shares[idx]),
+            (cash0_id, &cash0_shares[idx]),
+            (sec1_id, &sec1_shares[idx]),
+            (cash1_id, &cash1_shares[idx]),
+        ] {
+            enroll_client
+                .call(
+                    ENROLL_SHARE_METHOD,
+                    json!({
+                        "reservationIdHex": hex::encode(res_id.as_bytes()),
+                        "share": share.as_slice(),
+                    }),
+                )
+                .unwrap();
+        }
+        remote_peer_configs.push(RemotePqcPeerConfig {
+            index: idx,
+            rpc_url: peer_srv.rpc_url("localhost"),
+            rpc_cert_sha256_hex: hex::encode(pki.producer_pin),
+            mesh_addr: peer_srv.mesh_addr().to_string(),
+            mesh_signing_public_key_hex: hex::encode(peer_srv.mesh_signing_public_key()),
+        });
+        peer_services.push(peer_srv);
+    }
+
+    struct OwnedStateAuthorizer {
+        state: State,
+        authorizer: QuorumAuthorizer,
+        signers: BTreeMap<String, GovernanceSigner>,
+        timestamp: u64,
+        next_height: u64,
+    }
+    impl PqcActionAuthorizer for OwnedStateAuthorizer {
+        fn current_canonical_root(&mut self) -> Result<[u8; 32], String> {
+            Ok(self.state.root())
+        }
+        fn approve_action(&mut self, action: &Action) -> Result<([u8; 32], QuorumApproval), String> {
+            let before = self.state.root();
+            let stmt = action.approval_statement()?;
+            let approval = self.authorizer.approve(stmt, before, &self.signers)?;
+            let tx_bytes = action.encode(&approval, before)?;
+            let h = self.next_height;
+            self.next_height += 1;
+            self.state.apply_with_application_at_height(
+                &tx_bytes,
+                &self.authorizer,
+                self.timestamp,
+                h,
+                &defmi_avalanche_vm::application::NoApplications,
+            )?;
+            Ok((before, approval))
+        }
+    }
+
     let prod_tls = server_tls_context(
         pki.producer_cert.to_str().unwrap(),
         pki.producer_key.to_str().unwrap(),
         pki.ca_path.to_str().unwrap(),
     )
     .unwrap();
-    let producer_vm_snapshot = vm_state.clone();
-    let producer_authorizer = authorizer.clone();
-    let producer_signers = quorum_signers.clone();
-    let producer_server = PinnedTlsJsonRpcServer::start(
+    let coordinator_auth = Arc::new(Mutex::new(OwnedStateAuthorizer {
+        state: vm_state.clone(),
+        authorizer: authorizer.clone(),
+        signers: quorum_signers.clone(),
+        timestamp: START_TIME + 8,
+        next_height: 10,
+    }));
+    let producer_server = DistributedPqcProducerCoordinator::start(
+        policy.clone(),
+        BASE_ASSET,
+        QUOTE_ASSET,
+        remote_peer_configs,
+        client_ssl.clone(),
+        coordinator_auth,
         "127.0.0.1:0".parse().unwrap(),
         prod_tls,
         pki.client_pin,
         Duration::from_secs(300),
-        move |method, params| {
-            if method != "oclob.producePqcSettlementBundle" {
-                return Err(format!("unexpected producer method {method}"));
-            }
-            let req_policy: DeploymentCryptoPolicy =
-                serde_json::from_value(params["policy"].clone()).map_err(|e| e.to_string())?;
-            let req_plan: RoundPlan =
-                serde_json::from_value(params["plan"].clone()).map_err(|e| e.to_string())?;
-            let req_exec: AgreedRoundExecution =
-                serde_json::from_value(params["execution"].clone()).map_err(|e| e.to_string())?;
-            let req_slots: Vec<usize> =
-                serde_json::from_value(params["slots"].clone()).map_err(|e| e.to_string())?;
-            let mut chaining = StateChainingAuthorizer {
-                state: producer_vm_snapshot.clone(),
-                authorizer: &producer_authorizer,
-                signers: &producer_signers,
-                timestamp: START_TIME + 8,
-            };
-            let bundle = produce_pqc_round_settlement_bundle(
-                &req_policy,
-                BASE_ASSET,
-                QUOTE_ASSET,
-                &req_plan,
-                &req_exec,
-                &req_slots,
-                &dist_nodes,
-                &[
-                    DistributedPqcSlotInput {
-                        slot: 0,
-                        securities_reservation: &sec0_res,
-                        cash_reservation: &cash0_res,
-                        node_shares: (0..7)
-                            .map(|i| DistributedNodeSlotShare {
-                                securities_share: &sec0_shares[i],
-                                cash_share: &cash0_shares[i],
-                            })
-                            .collect(),
-                    },
-                    DistributedPqcSlotInput {
-                        slot: 1,
-                        securities_reservation: &sec1_res,
-                        cash_reservation: &cash1_res,
-                        node_shares: (0..7)
-                            .map(|i| DistributedNodeSlotShare {
-                                securities_share: &sec1_shares[i],
-                                cash_share: &cash1_shares[i],
-                            })
-                            .collect(),
-                    },
-                ],
-                &mut chaining,
-            )?;
-            serde_json::to_value(bundle).map_err(|e| e.to_string())
-        },
     )
     .unwrap();
+    // Register ONLY the public reservations on the stateless coordinator (zero secret shares!).
+    let coord_admin = PinnedTlsJsonRpcClient::new(
+        &producer_server.url("localhost"),
+        client_ssl.clone(),
+        pki.producer_pin,
+        Duration::from_secs(30),
+        MAX_DEFMI_RPC_RESPONSE_BYTES,
+    )
+    .unwrap();
+    for (slot_idx, sec_r, cash_r) in [(0usize, &sec0_res, &cash0_res), (1usize, &sec1_res, &cash1_res)] {
+        coord_admin
+            .call(
+                REGISTER_SLOT_RESERVATIONS_METHOD,
+                json!({
+                    "roundIdHex": hex::encode(plan.round_id),
+                    "slot": slot_idx,
+                    "securities": sec_r,
+                    "cash": cash_r,
+                }),
+            )
+            .unwrap();
+    }
 
     // 4. Start pinned mTLS DeFMI VM server returning the EXACT real `vm.rs` envelope.
     let defmi_tls = server_tls_context(
@@ -726,9 +795,15 @@ fn pqc_distributed_7node_pinned_mtls_multislot_and_recovery_e2e() {
                 let encoded = env.encode()?;
                 let mut state = live_vm_srv.lock().unwrap();
                 let before = state.root();
-                state.apply(&encoded, &auth_srv, START_TIME + 8)?;
-                let after = state.root();
                 let h = height_srv.fetch_add(1, Ordering::SeqCst) as u64;
+                state.apply_with_application_at_height(
+                    &encoded,
+                    &auth_srv,
+                    START_TIME + 8,
+                    h,
+                    &defmi_avalanche_vm::application::NoApplications,
+                )?;
+                let after = state.root();
                 tx_statuses_srv.lock().unwrap().insert(
                     tx_id.clone(),
                     json!({
@@ -774,7 +849,6 @@ fn pqc_distributed_7node_pinned_mtls_multislot_and_recovery_e2e() {
     .unwrap();
 
     // 5. Verify C2: wrong pinned server cert SHA-256 is rejected fail-closed!
-    let client_ssl = client_tls_context(&pki.client_cert, &pki.client_key, &pki.ca_path).unwrap();
     let wrong_pin_rpc = PinnedTlsJsonRpcClient::new(
         &defmi_rpc_server.url("localhost"),
         client_ssl.clone(),
@@ -866,6 +940,9 @@ fn pqc_distributed_7node_pinned_mtls_multislot_and_recovery_e2e() {
     }
 
     // 7. Verify H2 (state-synced validator without txStatus block details) + H4 crash recovery!
+    // Advance tip height by +500 blocks to prove state-synced recovery uses the EXACT
+    // commit-specific `committedHeight` from `result.receipt`, NEVER the current tip height/block/root!
+    height_counter.fetch_add(500, Ordering::SeqCst);
     state_synced_mode.store(true, Ordering::SeqCst);
     let recovery_path = journal_path.with_file_name("recovery.journal");
     let mut recovery_config = config.clone();
@@ -901,5 +978,11 @@ fn pqc_distributed_7node_pinned_mtls_multislot_and_recovery_e2e() {
         .settle_pqc_transactions(&id, &plan, &execution, &[0, 1], rpc.as_ref())
         .unwrap();
     assert_eq!(begin_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(settled_synced, settled_first);
+    assert_eq!(settled_synced.height, settled_first.height);
+    assert_eq!(settled_synced.transaction_id, settled_first.transaction_id);
+    assert_eq!(settled_synced.before_root, settled_first.before_root);
+    assert_eq!(settled_synced.statement, settled_first.statement);
+    assert!(settled_synced.block_id.starts_with("state-synced:height:"));
+    assert_eq!(settled_synced.after_root, [0u8; 32]);
+    drop(peer_services);
 }

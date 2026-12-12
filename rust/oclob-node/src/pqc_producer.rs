@@ -100,7 +100,7 @@ pub trait PqcActionAuthorizer {
     fn approve_action(&mut self, action: &Action) -> Result<([u8; 32], QuorumApproval), String>;
 }
 
-fn encode_action_params(
+pub(crate) fn encode_action_params(
     action: &Action,
     approval: &QuorumApproval,
     before_root: [u8; 32],
@@ -110,7 +110,7 @@ fn encode_action_params(
     Ok(envelope.params)
 }
 
-fn mesh_session_id(operation_id: Digest512, phase: &[u8]) -> [u8; 32] {
+pub(crate) fn mesh_session_id(operation_id: Digest512, phase: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(PQC_MESH_SESSION_DOMAIN);
     hash.update(operation_id.as_bytes());

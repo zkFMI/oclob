@@ -12,12 +12,50 @@ use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
 const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Bounded concurrent connections/handshakes to prevent pre-auth thread exhaustion DoS.
+const MAX_CONCURRENT_CONNECTIONS: usize = 16;
+/// Strict pre-authentication TLS handshake + mTLS pin timeout before applying the request timeout.
+const PRE_AUTH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+struct ConnectionPermit {
+    active: Arc<AtomicUsize>,
+}
+
+impl ConnectionPermit {
+    fn try_acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut current = active.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_CONCURRENT_CONNECTIONS {
+                return None;
+            }
+            match active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        active: Arc::clone(active),
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 pub struct PinnedTlsJsonRpcServer {
     address: SocketAddr,
@@ -43,6 +81,7 @@ impl PinnedTlsJsonRpcServer {
         let address = listener.local_addr().map_err(|e| e.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        let active_connections = Arc::new(AtomicUsize::new(0));
         let handler = Arc::new(handler);
         let handle = thread::Builder::new()
             .name("oclob-pqc-tls-rpc".into())
@@ -50,9 +89,16 @@ impl PinnedTlsJsonRpcServer {
                 while !thread_stop.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            let Some(permit) = ConnectionPermit::try_acquire(&active_connections)
+                            else {
+                                // Drop immediately when at concurrency cap without spawning a thread.
+                                drop(stream);
+                                continue;
+                            };
                             let tls = tls.clone();
                             let handler = Arc::clone(&handler);
                             let _ = thread::spawn(move || {
+                                let _permit = permit;
                                 let _ = serve_one(
                                     stream,
                                     tls,
@@ -103,10 +149,11 @@ fn serve_one(
     timeout: Duration,
     handler: &(dyn Fn(String, Value) -> Result<Value, String> + Send + Sync),
 ) -> Result<(), String> {
+    let handshake_timeout = PRE_AUTH_HANDSHAKE_TIMEOUT.min(timeout);
     stream
         .set_nonblocking(false)
-        .and_then(|_| stream.set_read_timeout(Some(timeout)))
-        .and_then(|_| stream.set_write_timeout(Some(timeout)))
+        .and_then(|_| stream.set_read_timeout(Some(handshake_timeout)))
+        .and_then(|_| stream.set_write_timeout(Some(handshake_timeout)))
         .map_err(|e| e.to_string())?;
     let mut tls_stream = tls.acceptor.accept(stream).map_err(|e| e.to_string())?;
     let peer_cert = tls_stream
@@ -117,6 +164,12 @@ fn serve_one(
     if certificate_fingerprint(&peer_der) != expected_client_cert_sha256 {
         return Err("TLS client certificate fingerprint mismatch".into());
     }
+    // Only grant the full request timeout after mTLS + exact client certificate pin verification.
+    tls_stream
+        .get_ref()
+        .set_read_timeout(Some(timeout))
+        .and_then(|_| tls_stream.get_ref().set_write_timeout(Some(timeout)))
+        .map_err(|e| e.to_string())?;
 
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
