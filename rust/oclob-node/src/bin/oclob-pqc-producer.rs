@@ -171,7 +171,36 @@ fn main() {
     }
 }
 
+fn resolve_producer_mode() -> Result<String, String> {
+    let mut cli_mode: Option<String> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--mode" {
+            let value = args
+                .next()
+                .ok_or_else(|| "--mode requires a value ('peer' or 'coordinator')".to_owned())?;
+            cli_mode = Some(value);
+        } else if let Some(value) = arg.strip_prefix("--mode=") {
+            cli_mode = Some(value.to_owned());
+        } else {
+            return Err(format!(
+                "unsupported CLI argument '{arg}' (only --mode peer|coordinator is supported)"
+            ));
+        }
+    }
+    cli_mode
+        .or_else(|| {
+            std::env::var("OCLOB_PQC_PRODUCER_MODE")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .ok_or_else(|| {
+            "explicit --mode <peer|coordinator> or OCLOB_PQC_PRODUCER_MODE is required".to_owned()
+        })
+}
+
 fn run() -> Result<(), String> {
+    let mode = resolve_producer_mode()?;
     let cluster: ClusterPublicConfig = read_json("/public/cluster.json")?;
     let config: MarketServiceConfig = read_json("/public/market.json")?;
     config.require_deployment_policy(&cluster)?;
@@ -179,9 +208,6 @@ fn run() -> Result<(), String> {
         return Err("oclob-pqc-producer requires PqcMode::On deployment policy".into());
     }
     require_installed_proof_backend(&config.deployment_crypto_policy)?;
-
-    let mode = std::env::var("OCLOB_PQC_PRODUCER_MODE")
-        .unwrap_or_else(|_| "coordinator".to_owned());
     let bind_addr: SocketAddr = std::env::var("OCLOB_PQC_PRODUCER_BIND")
         .unwrap_or_else(|_| "0.0.0.0:18443".to_owned())
         .parse()
