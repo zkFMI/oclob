@@ -93,26 +93,65 @@ fn run() -> Result<(), String> {
     )
     .map_err(err)?;
     let listener = TcpListener::bind(("0.0.0.0", config.endpoint.port)).map_err(err)?;
+    let parse_pin = |var: &str| -> Result<[u8; 32], String> {
+        let hex_val = std::env::var(var)
+            .map_err(|_| format!("{var} is required when overriding a PQC TLS endpoint"))?;
+        let bytes = hex::decode(hex_val.trim())
+            .map_err(|_| format!("{var} must be 64 hex characters"))?;
+        bytes
+            .try_into()
+            .map_err(|_| format!("{var} must be 32 bytes"))
+    };
     let pqc_provider: Option<Arc<dyn oclob_node::pqc_producer::PqcSettlementProvider>> =
-        std::env::var("OCLOB_PQC_PRODUCER_URL")
+        match std::env::var("OCLOB_PQC_PRODUCER_URL")
             .ok()
             .filter(|url| !url.trim().is_empty())
-            .map(|url| {
-                Arc::new(oclob_node::pqc_producer::HttpPqcSettlementProvider::new(
-                    url,
-                    Duration::from_secs(300),
-                )) as Arc<dyn oclob_node::pqc_producer::PqcSettlementProvider>
-            });
+        {
+            Some(url) => {
+                let pin = parse_pin("OCLOB_PQC_PRODUCER_CERT_SHA256")?;
+                let tls = oclob_node::network::client_tls_context(
+                    &coordinator.tls_certificate,
+                    &coordinator.tls_private_key,
+                    &coordinator.tls_ca,
+                )
+                .map_err(err)?;
+                Some(Arc::new(
+                    oclob_node::pqc_producer::PinnedTlsPqcSettlementProvider::new(
+                        &url,
+                        tls,
+                        pin,
+                        Duration::from_secs(300),
+                    )?,
+                )
+                    as Arc<dyn oclob_node::pqc_producer::PqcSettlementProvider>)
+            }
+            None => None,
+        };
     let pqc_rpc: Option<Arc<dyn oclob_node::pqc_producer::PqcDefmiRpc>> =
-        std::env::var("OCLOB_PQC_DEFMI_RPC_URL")
+        match std::env::var("OCLOB_PQC_DEFMI_RPC_URL")
             .ok()
             .filter(|url| !url.trim().is_empty())
-            .map(|url| {
-                Arc::new(oclob_node::pqc_producer::HttpPqcDefmiRpc::new(
-                    url,
-                    Duration::from_secs(120),
-                )) as Arc<dyn oclob_node::pqc_producer::PqcDefmiRpc>
-            });
+        {
+            Some(url) => {
+                let pin = parse_pin("OCLOB_PQC_DEFMI_RPC_CERT_SHA256")?;
+                let tls = oclob_node::network::client_tls_context(
+                    &coordinator.tls_certificate,
+                    &coordinator.tls_private_key,
+                    &coordinator.tls_ca,
+                )
+                .map_err(err)?;
+                Some(Arc::new(
+                    oclob_node::pqc_producer::PinnedTlsJsonRpcClient::new(
+                        &url,
+                        tls,
+                        pin,
+                        Duration::from_secs(120),
+                        oclob_node::pqc_producer::MAX_DEFMI_RPC_RESPONSE_BYTES,
+                    )?,
+                ) as Arc<dyn oclob_node::pqc_producer::PqcDefmiRpc>)
+            }
+            None => None,
+        };
     let engine = NativeMarketRuntime {
         cluster: cluster.clone(),
         coordinator,

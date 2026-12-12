@@ -177,9 +177,10 @@ impl MarketJournal {
         self.put(&key, plan, now, u64::MAX)
     }
 
-    /// Verify and durably persist a `PqcMode::On` settlement bundle across per-chunk and
-    /// per-slot entries, committing the lightweight manifest last at `pqc-settlement:{id}`.
-    /// Every individual outbox record stays bounded (< 1 MiB) even for multi-slot rounds.
+    /// Verify and durably persist a `PqcMode::On` settlement bundle across content-addressed
+    /// (digest-keyed) per-chunk and per-slot entries, committing the lightweight manifest last
+    /// at `pqc-settlement:{id}`. Because staging keys include `bundle_digest`, a crash prior to
+    /// manifest commit can never contaminate a subsequent retry's chunks under `enqueue_first_seen`.
     #[allow(clippy::too_many_arguments)]
     pub fn save_pqc_settlement_bundle(
         &self,
@@ -190,13 +191,16 @@ impl MarketJournal {
         round_id: [u8; 32],
         output: [u8; 32],
         slots: &[usize],
+        execution: &crate::edge_client::AgreedRoundExecution,
         at: u64,
     ) -> Result<crate::pqc_settlement::PqcRoundSettlementBundle, String> {
-        bundle.verify_all(expected_policy, market_id, round_id, output, slots)?;
+        bundle.verify_all(expected_policy, market_id, round_id, output, slots, execution)?;
+        let bundle_digest = bundle.canonical_digest_hex()?;
         let mut slot_indices = Vec::with_capacity(bundle.slots.len());
         for entry in &bundle.slots {
             for (idx, chunk) in entry.chunk_params.iter().enumerate() {
-                let chunk_key = format!("pqc-settlement-chunk:{id}:{}:{idx}", entry.slot);
+                let chunk_key =
+                    format!("pqc-settlement-chunk:{bundle_digest}:{}:{idx}", entry.slot);
                 self.put(&chunk_key, chunk, at, u64::MAX)?;
             }
             let header = crate::pqc_settlement::PqcSlotJournalHeader {
@@ -209,11 +213,12 @@ impl MarketJournal {
                 chunk_count: entry.chunk_params.len(),
                 commit_params: entry.commit_params.clone(),
             };
-            let slot_key = format!("pqc-settlement-slot:{id}:{}", entry.slot);
+            let slot_key = format!("pqc-settlement-slot:{bundle_digest}:{}", entry.slot);
             self.put(&slot_key, &header, at, u64::MAX)?;
             slot_indices.push(entry.slot);
         }
         let manifest = crate::pqc_settlement::PqcRoundSettlementManifest {
+            bundle_digest,
             round_id: bundle.round_id,
             public_output_sha256: bundle.public_output_sha256,
             slots: slot_indices,
@@ -224,7 +229,7 @@ impl MarketJournal {
     }
 
     /// Reassemble a previously persisted `PqcRoundSettlementBundle` from its manifest,
-    /// per-slot headers, and per-chunk payloads.
+    /// digest-keyed per-slot headers, and per-chunk payloads, verifying the full bundle digest.
     pub fn load_pqc_settlement_bundle(
         &self,
         id: &str,
@@ -234,9 +239,12 @@ impl MarketJournal {
         else {
             return Ok(None);
         };
+        if manifest.bundle_digest.len() != 64 || hex::decode(&manifest.bundle_digest).is_err() {
+            return Err("corrupted durable PQC settlement manifest digest".into());
+        }
         let mut slots = Vec::with_capacity(manifest.slots.len());
         for slot in &manifest.slots {
-            let slot_key = format!("pqc-settlement-slot:{id}:{slot}");
+            let slot_key = format!("pqc-settlement-slot:{}:{slot}", manifest.bundle_digest);
             let header: crate::pqc_settlement::PqcSlotJournalHeader = self
                 .get(&slot_key)?
                 .ok_or_else(|| format!("missing durable PQC settlement slot header {slot_key}"))?;
@@ -245,7 +253,8 @@ impl MarketJournal {
             }
             let mut chunk_params = Vec::with_capacity(header.chunk_count);
             for idx in 0..header.chunk_count {
-                let chunk_key = format!("pqc-settlement-chunk:{id}:{slot}:{idx}");
+                let chunk_key =
+                    format!("pqc-settlement-chunk:{}:{slot}:{idx}", manifest.bundle_digest);
                 let chunk: serde_json::Value = self
                     .get(&chunk_key)?
                     .ok_or_else(|| format!("missing durable PQC settlement chunk {chunk_key}"))?;
@@ -262,11 +271,15 @@ impl MarketJournal {
                 commit_params: header.commit_params,
             });
         }
-        Ok(Some(crate::pqc_settlement::PqcRoundSettlementBundle {
+        let bundle = crate::pqc_settlement::PqcRoundSettlementBundle {
             round_id: manifest.round_id,
             public_output_sha256: manifest.public_output_sha256,
             slots,
-        }))
+        };
+        if bundle.canonical_digest_hex()? != manifest.bundle_digest {
+            return Err("reassembled durable PQC settlement bundle digest mismatch".into());
+        }
+        Ok(Some(bundle))
     }
     pub fn put<T: Serialize + DeserializeOwned>(
         &self,

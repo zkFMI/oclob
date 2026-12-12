@@ -309,7 +309,8 @@ impl NativeMarketRuntime {
     }
 
     /// Produce, verify, and durably persist `pqc-settlement:{id}` into `self.journal`
-    /// from an agreed `PqcMode::On` matching round so `settle_pqc` can submit it to DeFMI.
+    /// from an agreed `PqcMode::On` matching round using the distributed 7-node PQ TCP mesh
+    /// prover so `settle_pqc` can submit it to DeFMI.
     #[allow(clippy::too_many_arguments)]
     pub fn produce_pqc_settlement_bundle(
         &self,
@@ -317,15 +318,15 @@ impl NativeMarketRuntime {
         plan: &RoundPlan,
         execution: &AgreedRoundExecution,
         slots: &[usize],
-        venue_nodes: &[defmi::pqc_notes::venue::Node],
-        slot_inputs: &[crate::pqc_producer::PqcMatchedSlotInput<'_>],
+        venue_nodes: &[crate::pqc_producer::DistributedVenueNode],
+        slot_inputs: &[crate::pqc_producer::DistributedPqcSlotInput<'_>],
         action_authorizer: &mut impl crate::pqc_producer::PqcActionAuthorizer,
-    ) -> Result<crate::pqc_producer::PqcProducedRound, String> {
+    ) -> Result<crate::pqc_settlement::PqcRoundSettlementBundle, String> {
         crate::deployment_policy::require_same(
             &self.cluster.deployment_crypto_policy,
             &self.config.deployment_crypto_policy,
         )?;
-        let produced = crate::pqc_producer::produce_pqc_round_settlement_bundle(
+        let bundle = crate::pqc_producer::produce_pqc_round_settlement_bundle(
             &self.config.deployment_crypto_policy,
             self.config.base_asset,
             self.config.quote_asset,
@@ -347,15 +348,15 @@ impl NativeMarketRuntime {
         );
         self.journal.save_pqc_settlement_bundle(
             id,
-            &produced.bundle,
+            &bundle,
             &self.config.deployment_crypto_policy,
             market_id,
             plan.round_id,
             output,
             slots,
+            execution,
             now()?,
-        )?;
-        Ok(produced)
+        )
     }
 
     /// Core `PqcMode::On` settlement submission path over any [`crate::pqc_producer::PqcDefmiRpc`]:
@@ -407,6 +408,7 @@ impl NativeMarketRuntime {
                         plan.round_id,
                         output,
                         slots,
+                        execution,
                         now()?,
                     )?
                 }
@@ -417,6 +419,7 @@ impl NativeMarketRuntime {
             plan.round_id,
             output,
             slots,
+            execution,
         )?;
         let settled: Settled = match self.journal.get(&format!("settled:{id}"))? {
             Some(saved) => saved,

@@ -25,6 +25,8 @@ pub mod native_finality;
 pub mod native_lifecycle;
 pub mod native_wallet;
 pub mod pqc_producer;
+pub mod pqc_producer_server;
+pub mod pqc_rpc;
 pub mod pqc_settlement;
 pub mod public_depth;
 pub mod public_depth_http;

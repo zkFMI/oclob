@@ -123,7 +123,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 [[package]]
 name = "avalanche-rpcchainvm-qomm"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/defmi.git?rev=86160d1b095ea6c058db927d2db7f659b125d73a#86160d1b095ea6c058db927d2db7f659b125d73a"
+source = "git+https://github.com/zkFMI/defmi.git?rev=1d06fefb8b6cbe503da26dcf397f884fee9d2c8b#1d06fefb8b6cbe503da26dcf397f884fee9d2c8b"
 dependencies = [
  "bytes",
  "prost",
@@ -480,7 +480,7 @@ dependencies = [
 [[package]]
 name = "defmi"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/defmi.git?rev=86160d1b095ea6c058db927d2db7f659b125d73a#86160d1b095ea6c058db927d2db7f659b125d73a"
+source = "git+https://github.com/zkFMI/defmi.git?rev=1d06fefb8b6cbe503da26dcf397f884fee9d2c8b#1d06fefb8b6cbe503da26dcf397f884fee9d2c8b"
 dependencies = [
  "base64",
  "bulletproofs",
@@ -509,7 +509,7 @@ dependencies = [
 [[package]]
 name = "defmi-avalanche-vm"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/defmi.git?rev=86160d1b095ea6c058db927d2db7f659b125d73a#86160d1b095ea6c058db927d2db7f659b125d73a"
+source = "git+https://github.com/zkFMI/defmi.git?rev=1d06fefb8b6cbe503da26dcf397f884fee9d2c8b#1d06fefb8b6cbe503da26dcf397f884fee9d2c8b"
 dependencies = [
  "avalanche-rpcchainvm-qomm",
  "base64",
@@ -1811,7 +1811,7 @@ checksum = "95067976aca6421a523e491fce939a3e65249bac4b977adee0ee9771568e8aa3"
 [[package]]
 name = "qomm-audit"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/zkpi.git?rev=2bc6d716403995adf623c19b1fab11b103760e6c#2bc6d716403995adf623c19b1fab11b103760e6c"
+source = "git+https://github.com/zkFMI/zkpi.git?rev=1e20d4de8be26a4aa2c9f8aa189920b267a13083#1e20d4de8be26a4aa2c9f8aa189920b267a13083"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -1830,7 +1830,7 @@ dependencies = [
 [[package]]
 name = "qomm-dsl"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/zkpi.git?rev=2bc6d716403995adf623c19b1fab11b103760e6c#2bc6d716403995adf623c19b1fab11b103760e6c"
+source = "git+https://github.com/zkFMI/zkpi.git?rev=1e20d4de8be26a4aa2c9f8aa189920b267a13083#1e20d4de8be26a4aa2c9f8aa189920b267a13083"
 dependencies = [
  "sha2",
 ]
@@ -1838,7 +1838,7 @@ dependencies = [
 [[package]]
 name = "qomm-mpc"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/zkpi.git?rev=2bc6d716403995adf623c19b1fab11b103760e6c#2bc6d716403995adf623c19b1fab11b103760e6c"
+source = "git+https://github.com/zkFMI/zkpi.git?rev=1e20d4de8be26a4aa2c9f8aa189920b267a13083#1e20d4de8be26a4aa2c9f8aa189920b267a13083"
 dependencies = [
  "qomm-dsl",
  "rand_core 0.6.4",
@@ -2803,7 +2803,7 @@ dependencies = [
 [[package]]
 name = "zkfmi-measure"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/zkpi.git?rev=2bc6d716403995adf623c19b1fab11b103760e6c#2bc6d716403995adf623c19b1fab11b103760e6c"
+source = "git+https://github.com/zkFMI/zkpi.git?rev=1e20d4de8be26a4aa2c9f8aa189920b267a13083#1e20d4de8be26a4aa2c9f8aa189920b267a13083"
 
 [[package]]
 name = "zkfmi-voleith"
@@ -2818,7 +2818,7 @@ dependencies = [
 [[package]]
 name = "zkfmi-zk"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/zkpi.git?rev=2bc6d716403995adf623c19b1fab11b103760e6c#2bc6d716403995adf623c19b1fab11b103760e6c"
+source = "git+https://github.com/zkFMI/zkpi.git?rev=1e20d4de8be26a4aa2c9f8aa189920b267a13083#1e20d4de8be26a4aa2c9f8aa189920b267a13083"
 dependencies = [
  "bulletproofs",
  "curve25519-dalek",
@@ -2831,12 +2831,13 @@ dependencies = [
 [[package]]
 name = "zkpi"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/zkpi.git?rev=2bc6d716403995adf623c19b1fab11b103760e6c#2bc6d716403995adf623c19b1fab11b103760e6c"
+source = "git+https://github.com/zkFMI/zkpi.git?rev=1e20d4de8be26a4aa2c9f8aa189920b267a13083#1e20d4de8be26a4aa2c9f8aa189920b267a13083"
 dependencies = [
  "bulletproofs",
  "curve25519-dalek",
  "frost-core",
  "frost-ristretto255",
+ "libc",
  "merlin",
  "rand_core 0.6.4",
  "serde",
@@ -2850,7 +2851,7 @@ dependencies = [
 [[package]]
 name = "zkpi-committee"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/zkpi.git?rev=2bc6d716403995adf623c19b1fab11b103760e6c#2bc6d716403995adf623c19b1fab11b103760e6c"
+source = "git+https://github.com/zkFMI/zkpi.git?rev=1e20d4de8be26a4aa2c9f8aa189920b267a13083#1e20d4de8be26a4aa2c9f8aa189920b267a13083"
 dependencies = [
  "base64",
  "curve25519-dalek",
@@ -2880,7 +2881,7 @@ dependencies = [
 [[package]]
 name = "zkpi-defmi-sdk"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/defmi.git?rev=86160d1b095ea6c058db927d2db7f659b125d73a#86160d1b095ea6c058db927d2db7f659b125d73a"
+source = "git+https://github.com/zkFMI/defmi.git?rev=1d06fefb8b6cbe503da26dcf397f884fee9d2c8b#1d06fefb8b6cbe503da26dcf397f884fee9d2c8b"
 dependencies = [
  "base64",
  "curve25519-dalek",
@@ -2902,7 +2903,7 @@ dependencies = [
 [[package]]
 name = "zkpi-optimistic"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/zkpi.git?rev=2bc6d716403995adf623c19b1fab11b103760e6c#2bc6d716403995adf623c19b1fab11b103760e6c"
+source = "git+https://github.com/zkFMI/zkpi.git?rev=1e20d4de8be26a4aa2c9f8aa189920b267a13083#1e20d4de8be26a4aa2c9f8aa189920b267a13083"
 dependencies = [
  "hex",
  "serde",
@@ -2913,7 +2914,7 @@ dependencies = [
 [[package]]
 name = "zkpi-proofs"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/zkpi.git?rev=2bc6d716403995adf623c19b1fab11b103760e6c#2bc6d716403995adf623c19b1fab11b103760e6c"
+source = "git+https://github.com/zkFMI/zkpi.git?rev=1e20d4de8be26a4aa2c9f8aa189920b267a13083#1e20d4de8be26a4aa2c9f8aa189920b267a13083"
 dependencies = [
  "bulletproofs",
  "curve25519-dalek",

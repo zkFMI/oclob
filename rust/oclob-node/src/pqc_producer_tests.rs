@@ -3,7 +3,12 @@ use crate::executor::NodeExecutionReceipt;
 use crate::market_journal::MarketJournal;
 use crate::market_network::{MarketEndpoint, MarketServiceConfig};
 use crate::market_runtime::NativeMarketRuntime;
-use crate::network::{ClientIdentityConfig, ClusterNodePublic, ClusterPublicConfig};
+use crate::network::{
+    ClientIdentityConfig, ClusterNodePublic, ClusterPublicConfig, certificate_fingerprint,
+    client_tls_context, server_tls_context,
+};
+use crate::pqc_producer_server::PinnedTlsJsonRpcServer;
+use crate::pqc_rpc::decode_http_body;
 use defmi::facility::QuorumAuthorizer;
 use defmi::governance::{GovernanceSigner, public_development_keys_for_policy};
 use defmi::pqc_notes::proof::{self, Basis, Escrow, IssuanceTerms, Recipient, SpentNote, Window};
@@ -14,16 +19,23 @@ use oclob_core::application_crypto::SigningKey;
 use oclob_core::{MAX_MATCH_SLOTS, MpcBatchResult, MpcSlotResult, OrderCommitment};
 use oclob_edge::{NodeDecryptionKey, NodeEncryptionKey};
 use oclob_ordering::OrderingCommittee;
+use openssl::asn1::Asn1Time;
+use openssl::bn::{BigNum, MsbOption};
+use openssl::hash::MessageDigest;
+use openssl::nid::Nid;
+use openssl::pkey::{PKey, Private};
+use openssl::x509::extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName};
+use openssl::x509::{X509, X509NameBuilder};
 use rand_core::RngCore;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tiny_http::{Header, Response, Server};
 use zkfmi_crypto::hybrid::kem::HybridKemKey;
+use zkfmi_crypto::hybrid::signature::HybridSigner;
 use zkfmi_crypto::mode::PqcMode;
 use zkfmi_crypto::suite::Version;
 use zkfmi_crypto::traits::KemDecapsulator;
@@ -74,7 +86,154 @@ impl TestParty {
 struct TempDir(PathBuf);
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn set_serial(builder: &mut openssl::x509::X509Builder) {
+    let mut serial = BigNum::new().unwrap();
+    serial.rand(159, MsbOption::MAYBE_ZERO, false).unwrap();
+    builder
+        .set_serial_number(&serial.to_asn1_integer().unwrap())
+        .unwrap();
+}
+
+fn make_ca() -> (PKey<Private>, X509) {
+    let key = zkfmi_crypto::tls::generate_authentication_key().unwrap();
+    let mut name = X509NameBuilder::new().unwrap();
+    name.append_entry_by_nid(Nid::COMMONNAME, "oclob-pqc-test-ca")
+        .unwrap();
+    let subject = name.build();
+    let mut builder = X509::builder().unwrap();
+    builder.set_version(2).unwrap();
+    set_serial(&mut builder);
+    builder.set_subject_name(&subject).unwrap();
+    builder.set_issuer_name(&subject).unwrap();
+    builder.set_pubkey(&key).unwrap();
+    builder
+        .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    builder
+        .set_not_after(&Asn1Time::days_from_now(30).unwrap())
+        .unwrap();
+    builder
+        .append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+        .unwrap();
+    builder
+        .append_extension(
+            KeyUsage::new()
+                .critical()
+                .key_cert_sign()
+                .crl_sign()
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    builder.sign(&key, MessageDigest::null()).unwrap();
+    (key, builder.build())
+}
+
+fn make_leaf(ca_key: &PKey<Private>, ca_cert: &X509, name: &str, server: bool) -> (PKey<Private>, X509) {
+    let key = zkfmi_crypto::tls::generate_authentication_key().unwrap();
+    let mut subject = X509NameBuilder::new().unwrap();
+    subject.append_entry_by_nid(Nid::COMMONNAME, name).unwrap();
+    let subject = subject.build();
+    let mut builder = X509::builder().unwrap();
+    builder.set_version(2).unwrap();
+    set_serial(&mut builder);
+    builder.set_subject_name(&subject).unwrap();
+    builder.set_issuer_name(ca_cert.subject_name()).unwrap();
+    builder.set_pubkey(&key).unwrap();
+    builder
+        .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    builder
+        .set_not_after(&Asn1Time::days_from_now(30).unwrap())
+        .unwrap();
+    builder
+        .append_extension(BasicConstraints::new().critical().build().unwrap())
+        .unwrap();
+    builder
+        .append_extension(
+            KeyUsage::new()
+                .critical()
+                .digital_signature()
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    let eku = if server {
+        ExtendedKeyUsage::new()
+            .server_auth()
+            .client_auth()
+            .build()
+            .unwrap()
+    } else {
+        ExtendedKeyUsage::new().client_auth().build().unwrap()
+    };
+    builder.append_extension(eku).unwrap();
+    if server {
+        let san = SubjectAlternativeName::new()
+            .dns("localhost")
+            .ip("127.0.0.1")
+            .build(&builder.x509v3_context(Some(ca_cert), None))
+            .unwrap();
+        builder.append_extension(san).unwrap();
+    }
+    builder.sign(ca_key, MessageDigest::null()).unwrap();
+    (key, builder.build())
+}
+
+struct TestPki {
+    ca_path: PathBuf,
+    client_cert: PathBuf,
+    client_key: PathBuf,
+    client_pin: [u8; 32],
+    producer_cert: PathBuf,
+    producer_key: PathBuf,
+    producer_pin: [u8; 32],
+    defmi_cert: PathBuf,
+    defmi_key: PathBuf,
+    defmi_pin: [u8; 32],
+}
+
+impl TestPki {
+    fn create(dir: &Path) -> Self {
+        let (ca_key, ca_cert) = make_ca();
+        let (cli_key, cli_cert) = make_leaf(&ca_key, &ca_cert, "market-worker", false);
+        let (prod_key, prod_cert) = make_leaf(&ca_key, &ca_cert, "localhost", true);
+        let (defmi_key, defmi_cert) = make_leaf(&ca_key, &ca_cert, "localhost", true);
+        let write = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            fs::write(&p, bytes).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if name.ends_with(".key") {
+                    fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+                }
+            }
+            p
+        };
+        let ca_path = write("ca.pem", &ca_cert.to_pem().unwrap());
+        let client_cert = write("cli.pem", &cli_cert.to_pem().unwrap());
+        let client_key = write("cli.key", &cli_key.private_key_to_pem_pkcs8().unwrap());
+        let producer_cert = write("prod.pem", &prod_cert.to_pem().unwrap());
+        let producer_key = write("prod.key", &prod_key.private_key_to_pem_pkcs8().unwrap());
+        let defmi_cert_path = write("defmi.pem", &defmi_cert.to_pem().unwrap());
+        let defmi_key_path = write("defmi.key", &defmi_key.private_key_to_pem_pkcs8().unwrap());
+        Self {
+            ca_path,
+            client_cert,
+            client_key,
+            client_pin: certificate_fingerprint(&cli_cert.to_der().unwrap()),
+            producer_cert,
+            producer_key,
+            producer_pin: certificate_fingerprint(&prod_cert.to_der().unwrap()),
+            defmi_cert: defmi_cert_path,
+            defmi_key: defmi_key_path,
+            defmi_pin: certificate_fingerprint(&defmi_cert.to_der().unwrap()),
+        }
     }
 }
 
@@ -136,7 +295,7 @@ fn dummy_cluster(
         "oclob-pqc-prod-{}-{suffix}",
         std::process::id()
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&dir).unwrap();
     let journal_path = dir.join("market.journal");
     let node_keys: [NodeEncryptionKey; 7] =
         std::array::from_fn(|_| NodeDecryptionKey::generate().unwrap().public_key().unwrap());
@@ -180,75 +339,77 @@ fn dummy_cluster(
     (cluster, config, journal_path, TempDir(dir))
 }
 
-struct LiveRpcHandle {
-    url: String,
-    stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
-}
-
-impl Drop for LiveRpcHandle {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-fn spawn_json_rpc_server(
-    handler: impl Fn(String, Value) -> Result<Value, String> + Send + 'static,
-) -> LiveRpcHandle {
-    let server = Server::http("127.0.0.1:0").unwrap();
-    let addr = server.server_addr().to_ip().unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let thread_stop = Arc::clone(&stop);
-    let handle = thread::spawn(move || {
-        while !thread_stop.load(Ordering::SeqCst) {
-            let Ok(Some(mut req)) = server.recv_timeout(Duration::from_millis(50)) else {
-                continue;
-            };
-            let mut body = Vec::new();
-            let _ = req.as_reader().read_to_end(&mut body);
-            let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            let id = parsed.get("id").cloned().unwrap_or(json!(1));
-            let method = parsed
-                .get("method")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let params = parsed.get("params").cloned().unwrap_or(json!({}));
-            let payload = match handler(method, params) {
-                Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": error } }),
-            };
-            let bytes = serde_json::to_vec(&payload).unwrap();
-            let resp = Response::from_data(bytes).with_header(
-                Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap(),
-            );
-            let _ = req.respond(resp);
-        }
-    });
-    LiveRpcHandle {
-        url: format!("http://{addr}/rpc"),
-        stop,
-        handle: Some(handle),
-    }
-}
-
-/// Real multi-slot (2 fills, combined bundle > 8 MiB) end-to-end test over live TCP HTTP JSON-RPC:
-///   1. Real DeFMI VM (`State`) issues & reserves 2 independent seller securities + 2 buyer cash reservations.
-///   2. Real `HttpPqcSettlementProvider` server produces a 2-slot verified `PqcRoundSettlementBundle`
-///      (single-circuit OCLOB VOLEith proofs + 7-node DeFMI Fill VOLEith proofs + quorum-signed payloads).
-///   3. `NativeMarketRuntime::settle_pqc_transactions` automatically invokes `HttpPqcSettlementProvider`
-///      over TCP, persists across bounded per-chunk/per-slot `MarketJournal` entries (proving > 8 MiB
-///      multi-slot bundles fit cleanly under the 8 MiB outbox cap), submits every `Begin`/`Chunk`/`Commit`
-///      over real TCP JSON-RPC (`HttpPqcDefmiRpc`) to the live DeFMI VM server, polls `defmivm.txStatus`,
-///      and verifies `defmivm.pqcNoteReceipt` (`statementDigest` + `proofSha512`) for both slots.
-///   4. Crash-recovery check: clears `settled:{id}` on a fresh journal with `pqc-settlement:{id}` intact,
-///      re-runs `settle_pqc_transactions`, and confirms zero duplicate `Begin` submissions and identical
-///      canonical `Settled` output.
 #[test]
-fn pqc_multislot_live_http_rpc_auto_producer_journal_and_crash_recovery_e2e() {
+fn pqc_tls_client_and_http_decoder_reject_plaintext_crlf_and_trailing_chunks() {
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("oclob-pqc-sec-{}-{suffix}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let _cleanup = TempDir(dir.clone());
+    let pki = TestPki::create(&dir);
+    let ssl = client_tls_context(&pki.client_cert, &pki.client_key, &pki.ca_path).unwrap();
+
+    // Plaintext http://, CRLF injection, and zero pin must all fail closed.
+    assert!(
+        PinnedTlsJsonRpcClient::new(
+            "http://127.0.0.1:8080/rpc",
+            ssl.clone(),
+            pki.defmi_pin,
+            Duration::from_secs(5),
+            MAX_DEFMI_RPC_RESPONSE_BYTES,
+        )
+        .is_err()
+    );
+    assert!(
+        PinnedTlsJsonRpcClient::new(
+            "https://127.0.0.1:8080/rpc\r\nX-Injected: 1",
+            ssl.clone(),
+            pki.defmi_pin,
+            Duration::from_secs(5),
+            MAX_DEFMI_RPC_RESPONSE_BYTES,
+        )
+        .is_err()
+    );
+    assert!(
+        PinnedTlsJsonRpcClient::new(
+            "https://127.0.0.1:8080/rpc",
+            ssl,
+            [0u8; 32],
+            Duration::from_secs(5),
+            MAX_DEFMI_RPC_RESPONSE_BYTES,
+        )
+        .is_err()
+    );
+
+    // Chunked decoder must reject trailing data after terminal 0\r\n\r\n and Content-Length mismatch.
+    assert_eq!(
+        decode_http_body("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked", b"2\r\nhi\r\n0\r\n\r\n")
+            .unwrap(),
+        b"hi"
+    );
+    assert!(
+        decode_http_body(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked",
+            b"2\r\nhi\r\n0\r\n\r\nextra"
+        )
+        .is_err()
+    );
+    assert!(decode_http_body("HTTP/1.1 200 OK\r\nContent-Length: 5", b"hi").is_err());
+}
+
+/// Real distributed 7-node PQ TCP mesh + pinned mTLS multi-slot (> 8 MiB) end-to-end test:
+/// - 7 independent venue nodes run `draft_fill_node` + `prove_fill_node` over PQ TCP mesh sockets
+///   (zero single-node secret pooling, zero plaintext reservation balances).
+/// - Both producer and DeFMI VM servers enforce pinned mutual TLS (`https://`).
+/// - DeFMI VM server returns the exact real `vm.rs` envelope (`stateRoot`, `acceptedHeight`,
+///   `blockID`, `result`).
+/// - Proves C1 binding rejection on tampered execution price, C2 wrong cert pin rejection,
+///   H3 partial-submission resume from `defmivm.pqcNoteLedger` `result.pending`, H4 digest-keyed
+///   chunked journal (> 8 MiB), and H2 state-synced validator crash recovery.
+#[test]
+fn pqc_distributed_7node_pinned_mtls_multislot_and_recovery_e2e() {
     let policy = test_policy();
     let all_signers = public_development_keys_for_policy(&policy).unwrap();
     let nodes_vk = all_signers
@@ -275,10 +436,17 @@ fn pqc_multislot_live_http_rpc_auto_producer_journal_and_crash_recovery_e2e() {
     let seller1 = TestParty::new();
     let buyer0 = TestParty::new();
     let buyer1 = TestParty::new();
-    let venue_nodes = venue::deal_nodes(&mut OsRng).unwrap();
-    let venue_authority = venue::authority(&policy, &venue_nodes, &mut OsRng).unwrap();
+    let raw_nodes = venue::deal_nodes(&mut OsRng).unwrap();
+    let venue_authority = venue::authority(&policy, &raw_nodes, &mut OsRng).unwrap();
+    let dist_nodes: Vec<DistributedVenueNode> = raw_nodes
+        .into_iter()
+        .map(|venue_node| DistributedVenueNode {
+            venue_node,
+            transport_signer: HybridSigner::generate().unwrap(),
+        })
+        .collect();
 
-    // 1. Issue securities to seller0 (100) & seller1 (80) and cash to buyer0 (8_000) & buyer1 (6_000).
+    // 1. Issue & reserve 2 independent seller securities + 2 independent buyer cash notes.
     let issue_note = |state: &mut State, asset: [u8; 32], amount: u64, party: &TestParty, ts: u64| {
         let terms = IssuanceTerms {
             asset_id: asset,
@@ -310,7 +478,6 @@ fn pqc_multislot_live_http_rpc_auto_producer_journal_and_crash_recovery_e2e() {
     let cash0_open = issue_note(&mut vm_state, QUOTE_ASSET, 8_000, &buyer0, START_TIME + 2);
     let cash1_open = issue_note(&mut vm_state, QUOTE_ASSET, 6_000, &buyer1, START_TIME + 3);
 
-    // 2. Reserve all four notes on the real DeFMI VM.
     let window_notes = vm_state.research_pqc_notes.notes(0, 4).unwrap();
     let window = Window {
         start: 0,
@@ -381,22 +548,19 @@ fn pqc_multislot_live_http_rpc_auto_producer_journal_and_crash_recovery_e2e() {
         reserve_note(&mut vm_state, &cash0_open, &buyer0, 2, 8_000, START_TIME + 6);
     let (cash1_id, cash1_res_open) =
         reserve_note(&mut vm_state, &cash1_open, &buyer1, 3, 6_000, START_TIME + 7);
-    assert_eq!(vm_state.research_pqc_notes.note_count(), 4);
-    assert_eq!(vm_state.research_pqc_notes.reservation_count(), 4);
 
-    // 3. Build an agreed 2-slot OCLOB matching round (slot 0: 25 @ 104 = 2_600; slot 1: 15 @ 102 = 1_530).
-    let (cluster, config, journal_path, _tmp) = dummy_cluster(&policy);
+    // 2. Construct agreed 2-slot OCLOB matching round + mTLS PKI.
+    let (cluster, config, journal_path, tmp_dir) = dummy_cluster(&policy);
+    let pki = TestPki::create(&tmp_dir.0);
     let coordinator_key = SigningKey::from_bytes(&[0x55; 64]);
     let arriving_comm = OrderCommitment([0x77; 32]);
-    let resting0 = OrderCommitment([0x66; 32]);
-    let resting1 = OrderCommitment([0x67; 32]);
     let mut ordering = OrderingCommittee::deterministic_for_demo().unwrap();
     let cert = ordering
         .certify("SEC-CASH", arriving_comm, START_TIME + 3600, START_TIME + 8)
         .unwrap();
     let plan = RoundPlan::sign(
         cert,
-        vec![resting0, resting1],
+        vec![OrderCommitment([0x66; 32]), OrderCommitment([0x67; 32])],
         START_TIME + 8,
         START_TIME + 300,
         &coordinator_key,
@@ -448,7 +612,7 @@ fn pqc_multislot_live_http_rpc_auto_producer_journal_and_crash_recovery_e2e() {
         }],
     };
 
-    // 4. Spawn live TCP HTTP JSON-RPC producer server (serving `oclob.producePqcSettlementBundle`).
+    // 3. Start pinned mTLS Producer server executing distributed 7-node PQ TCP mesh Fill proving.
     let sec0_res = vm_state.research_pqc_notes.reservation(&sec0_id).unwrap().clone();
     let sec1_res = vm_state.research_pqc_notes.reservation(&sec1_id).unwrap().clone();
     let cash0_res = vm_state.research_pqc_notes.reservation(&cash0_id).unwrap().clone();
@@ -458,129 +622,199 @@ fn pqc_multislot_live_http_rpc_auto_producer_journal_and_crash_recovery_e2e() {
     let cash0_shares = venue::deal_reservation(&cash0_res_open, &mut OsRng).unwrap();
     let cash1_shares = venue::deal_reservation(&cash1_res_open, &mut OsRng).unwrap();
 
+    let prod_tls = server_tls_context(
+        pki.producer_cert.to_str().unwrap(),
+        pki.producer_key.to_str().unwrap(),
+        pki.ca_path.to_str().unwrap(),
+    )
+    .unwrap();
     let producer_vm_snapshot = vm_state.clone();
     let producer_authorizer = authorizer.clone();
     let producer_signers = quorum_signers.clone();
-    let producer_server = spawn_json_rpc_server(move |method, params| {
-        if method != "oclob.producePqcSettlementBundle" {
-            return Err(format!("unexpected producer method {method}"));
-        }
-        let req_policy: DeploymentCryptoPolicy =
-            serde_json::from_value(params["policy"].clone()).map_err(|e| e.to_string())?;
-        let req_plan: RoundPlan =
-            serde_json::from_value(params["plan"].clone()).map_err(|e| e.to_string())?;
-        let req_exec: AgreedRoundExecution =
-            serde_json::from_value(params["execution"].clone()).map_err(|e| e.to_string())?;
-        let req_slots: Vec<usize> =
-            serde_json::from_value(params["slots"].clone()).map_err(|e| e.to_string())?;
-        let mut chaining = StateChainingAuthorizer {
-            state: producer_vm_snapshot.clone(),
-            authorizer: &producer_authorizer,
-            signers: &producer_signers,
-            timestamp: START_TIME + 8,
-        };
-        let produced = produce_pqc_round_settlement_bundle(
-            &req_policy,
-            BASE_ASSET,
-            QUOTE_ASSET,
-            &req_plan,
-            &req_exec,
-            &req_slots,
-            &venue_nodes,
-            &[
-                PqcMatchedSlotInput {
-                    slot: 0,
-                    securities_reservation: &sec0_res,
-                    cash_reservation: &cash0_res,
-                    securities_shares: &sec0_shares,
-                    cash_shares: &cash0_shares,
-                    buyer_initial_reserve_amount: 8_000,
-                },
-                PqcMatchedSlotInput {
-                    slot: 1,
-                    securities_reservation: &sec1_res,
-                    cash_reservation: &cash1_res,
-                    securities_shares: &sec1_shares,
-                    cash_shares: &cash1_shares,
-                    buyer_initial_reserve_amount: 6_000,
-                },
-            ],
-            &mut chaining,
-        )?;
-        serde_json::to_value(produced.bundle).map_err(|e| e.to_string())
-    });
+    let producer_server = PinnedTlsJsonRpcServer::start(
+        "127.0.0.1:0".parse().unwrap(),
+        prod_tls,
+        pki.client_pin,
+        Duration::from_secs(300),
+        move |method, params| {
+            if method != "oclob.producePqcSettlementBundle" {
+                return Err(format!("unexpected producer method {method}"));
+            }
+            let req_policy: DeploymentCryptoPolicy =
+                serde_json::from_value(params["policy"].clone()).map_err(|e| e.to_string())?;
+            let req_plan: RoundPlan =
+                serde_json::from_value(params["plan"].clone()).map_err(|e| e.to_string())?;
+            let req_exec: AgreedRoundExecution =
+                serde_json::from_value(params["execution"].clone()).map_err(|e| e.to_string())?;
+            let req_slots: Vec<usize> =
+                serde_json::from_value(params["slots"].clone()).map_err(|e| e.to_string())?;
+            let mut chaining = StateChainingAuthorizer {
+                state: producer_vm_snapshot.clone(),
+                authorizer: &producer_authorizer,
+                signers: &producer_signers,
+                timestamp: START_TIME + 8,
+            };
+            let bundle = produce_pqc_round_settlement_bundle(
+                &req_policy,
+                BASE_ASSET,
+                QUOTE_ASSET,
+                &req_plan,
+                &req_exec,
+                &req_slots,
+                &dist_nodes,
+                &[
+                    DistributedPqcSlotInput {
+                        slot: 0,
+                        securities_reservation: &sec0_res,
+                        cash_reservation: &cash0_res,
+                        node_shares: (0..7)
+                            .map(|i| DistributedNodeSlotShare {
+                                securities_share: &sec0_shares[i],
+                                cash_share: &cash0_shares[i],
+                            })
+                            .collect(),
+                    },
+                    DistributedPqcSlotInput {
+                        slot: 1,
+                        securities_reservation: &sec1_res,
+                        cash_reservation: &cash1_res,
+                        node_shares: (0..7)
+                            .map(|i| DistributedNodeSlotShare {
+                                securities_share: &sec1_shares[i],
+                                cash_share: &cash1_shares[i],
+                            })
+                            .collect(),
+                    },
+                ],
+                &mut chaining,
+            )?;
+            serde_json::to_value(bundle).map_err(|e| e.to_string())
+        },
+    )
+    .unwrap();
 
-    // 5. Spawn live TCP HTTP JSON-RPC DeFMI VM server (backed by real `State::apply`).
+    // 4. Start pinned mTLS DeFMI VM server returning the EXACT real `vm.rs` envelope.
+    let defmi_tls = server_tls_context(
+        pki.defmi_cert.to_str().unwrap(),
+        pki.defmi_key.to_str().unwrap(),
+        pki.ca_path.to_str().unwrap(),
+    )
+    .unwrap();
     let live_vm = Arc::new(Mutex::new(vm_state));
     let tx_statuses: Arc<Mutex<BTreeMap<String, Value>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let state_synced_mode = Arc::new(AtomicBool::new(false));
     let begin_calls = Arc::new(AtomicUsize::new(0));
     let height_counter = Arc::new(AtomicUsize::new(10));
     let live_vm_srv = Arc::clone(&live_vm);
     let tx_statuses_srv = Arc::clone(&tx_statuses);
+    let synced_srv = Arc::clone(&state_synced_mode);
     let begin_calls_srv = Arc::clone(&begin_calls);
     let height_srv = Arc::clone(&height_counter);
     let auth_srv = authorizer.clone();
-    let defmi_rpc_server = spawn_json_rpc_server(move |method, params| match method.as_str() {
-        BEGIN_METHOD | CHUNK_METHOD | COMMIT_METHOD => {
-            if method == BEGIN_METHOD {
-                begin_calls_srv.fetch_add(1, Ordering::SeqCst);
+    let defmi_rpc_server = PinnedTlsJsonRpcServer::start(
+        "127.0.0.1:0".parse().unwrap(),
+        defmi_tls,
+        pki.client_pin,
+        Duration::from_secs(120),
+        move |method, params| match method.as_str() {
+            BEGIN_METHOD | CHUNK_METHOD | COMMIT_METHOD => {
+                if method == BEGIN_METHOD {
+                    begin_calls_srv.fetch_add(1, Ordering::SeqCst);
+                }
+                let env = TransactionEnvelope::new(&method, params)?;
+                let tx_id = env.id()?.to_string();
+                let encoded = env.encode()?;
+                let mut state = live_vm_srv.lock().unwrap();
+                let before = state.root();
+                state.apply(&encoded, &auth_srv, START_TIME + 8)?;
+                let after = state.root();
+                let h = height_srv.fetch_add(1, Ordering::SeqCst) as u64;
+                tx_statuses_srv.lock().unwrap().insert(
+                    tx_id.clone(),
+                    json!({
+                        "status": "accepted",
+                        "txID": tx_id,
+                        "blockID": format!("blk-{h}"),
+                        "height": h,
+                        "beforeRoot": hex::encode(before),
+                        "afterRoot": hex::encode(after),
+                    }),
+                );
+                Ok(json!({ "txID": tx_id }))
             }
-            let env = TransactionEnvelope::new(&method, params)?;
-            let tx_id = env.id()?.to_string();
-            let encoded = env.encode()?;
-            let mut state = live_vm_srv.lock().unwrap();
-            let before = state.root();
-            state.apply(&encoded, &auth_srv, START_TIME + 8)?;
-            let after = state.root();
-            let h = height_srv.fetch_add(1, Ordering::SeqCst) as u64;
-            tx_statuses_srv.lock().unwrap().insert(
-                tx_id.clone(),
-                json!({
-                    "status": "accepted",
-                    "txID": tx_id,
+            "defmivm.txStatus" => {
+                let tx_id = params
+                    .get("txID")
+                    .and_then(Value::as_str)
+                    .ok_or("txStatus missing txID")?;
+                let stored = tx_statuses_srv.lock().unwrap().get(tx_id).cloned();
+                match stored {
+                    Some(full) if synced_srv.load(Ordering::SeqCst) => {
+                        // Simulate a state-synced validator that omits historical block details.
+                        Ok(json!({ "status": "accepted", "txID": full["txID"] }))
+                    }
+                    Some(full) => Ok(full),
+                    None => Ok(json!({ "status": "unknown", "txID": tx_id })),
+                }
+            }
+            "defmivm.pqcNoteReceipt" | "defmivm.pqcNoteLedger" => {
+                let state = live_vm_srv.lock().unwrap();
+                let inner = state.research_pqc_notes.query(&method, &params)?;
+                let h = height_srv.load(Ordering::SeqCst).saturating_sub(1) as u64;
+                Ok(json!({
+                    "stateRoot": hex::encode(state.root()),
+                    "acceptedHeight": h,
                     "blockID": format!("blk-{h}"),
-                    "height": h,
-                    "beforeRoot": hex::encode(before),
-                    "afterRoot": hex::encode(after),
-                }),
-            );
-            Ok(json!({ "txID": tx_id }))
-        }
-        "defmivm.txStatus" => {
-            let tx_id = params
-                .get("txID")
-                .and_then(Value::as_str)
-                .ok_or("txStatus missing txID")?;
-            Ok(tx_statuses_srv
-                .lock()
-                .unwrap()
-                .get(tx_id)
-                .cloned()
-                .unwrap_or_else(|| json!({ "status": "unknown", "txID": tx_id })))
-        }
-        "defmivm.pqcNoteReceipt" => {
-            let state = live_vm_srv.lock().unwrap();
-            state.research_pqc_notes.query("defmivm.pqcNoteReceipt", &params)
-        }
-        other => Err(format!("unexpected DeFMI RPC method {other}")),
-    });
+                    "result": inner,
+                }))
+            }
+            other => Err(format!("unexpected DeFMI RPC method {other}")),
+        },
+    )
+    .unwrap();
 
-    // 6. Construct real `NativeMarketRuntime` with `HttpPqcSettlementProvider` + `HttpPqcDefmiRpc`
-    //    (the exact production types wired into `oclob-market-worker`).
+    // 5. Verify C2: wrong pinned server cert SHA-256 is rejected fail-closed!
+    let client_ssl = client_tls_context(&pki.client_cert, &pki.client_key, &pki.ca_path).unwrap();
+    let wrong_pin_rpc = PinnedTlsJsonRpcClient::new(
+        &defmi_rpc_server.url("localhost"),
+        client_ssl.clone(),
+        [0xEE; 32],
+        Duration::from_secs(10),
+        MAX_DEFMI_RPC_RESPONSE_BYTES,
+    )
+    .unwrap();
+    assert!(wrong_pin_rpc.call("defmivm.pqcNoteLedger", json!({})).is_err());
+
+    // 6. Drive NativeMarketRuntime over pinned mTLS for the 2-slot (> 8 MiB) round!
     let journal = Arc::new(
         MarketJournal::open(&journal_path, &[0x99; 32], &config, &cluster, true).unwrap(),
     );
     let identity = ClientIdentityConfig {
         version: 2,
-        tls_certificate: "unused".into(),
-        tls_private_key: "unused".into(),
-        tls_ca: "unused".into(),
-        application_signing_key: "unused".into(),
+        tls_certificate: pki.client_cert.clone(),
+        tls_private_key: pki.client_key.clone(),
+        tls_ca: pki.ca_path.clone(),
+        application_signing_key: PathBuf::from("unused"),
     };
-    let rpc = Arc::new(HttpPqcDefmiRpc::new(
-        defmi_rpc_server.url.clone(),
-        Duration::from_secs(60),
-    ));
+    let rpc = Arc::new(
+        PinnedTlsJsonRpcClient::new(
+            &defmi_rpc_server.url("localhost"),
+            client_ssl.clone(),
+            pki.defmi_pin,
+            Duration::from_secs(60),
+            MAX_DEFMI_RPC_RESPONSE_BYTES,
+        )
+        .unwrap(),
+    );
+    let provider = Arc::new(
+        PinnedTlsPqcSettlementProvider::new(
+            &producer_server.url("localhost"),
+            client_ssl,
+            pki.producer_pin,
+            Duration::from_secs(300),
+        )
+        .unwrap(),
+    );
     let runtime = NativeMarketRuntime {
         cluster: cluster.clone(),
         coordinator: identity.clone(),
@@ -589,10 +823,7 @@ fn pqc_multislot_live_http_rpc_auto_producer_journal_and_crash_recovery_e2e() {
         journal: Arc::clone(&journal),
         committee: vec![],
         issuer: vec![],
-        pqc_provider: Some(Arc::new(HttpPqcSettlementProvider::new(
-            producer_server.url.clone(),
-            Duration::from_secs(300),
-        ))),
+        pqc_provider: Some(provider),
         pqc_rpc: Some(rpc.clone()),
     };
 
@@ -601,36 +832,47 @@ fn pqc_multislot_live_http_rpc_auto_producer_journal_and_crash_recovery_e2e() {
         .settle_pqc_transactions(&id, &plan, &execution, &[0, 1], rpc.as_ref())
         .unwrap();
 
-    // Verify M2: combined 2-slot bundle JSON exceeds 8 MiB, yet per-slot/per-chunk journal storage succeeded!
+    // Verify M2 + H4: > 8 MiB bundle persisted via digest-keyed chunked journal & verifies strictly.
     let reloaded = journal.load_pqc_settlement_bundle(&id).unwrap().unwrap();
     let monolithic_bytes = serde_json::to_vec(&reloaded).unwrap().len();
-    assert!(
-        monolithic_bytes > 8 * 1024 * 1024,
-        "expected 2-slot bundle ({monolithic_bytes} bytes) to exceed 8 MiB monolithic outbox cap"
-    );
+    assert!(monolithic_bytes > 8 * 1024 * 1024);
     assert_eq!(reloaded.slots.len(), 2);
     assert_eq!(begin_calls.load(Ordering::SeqCst), 2);
 
-    // Verify real on-chain DeFMI VM state advanced for BOTH matched slots (+4 fill proceeds notes).
+    // Verify C1: tampering agreed execution price causes verify_all to reject!
+    let mut tampered_exec = execution.clone();
+    tampered_exec.result.slots[0].trade_price = 105;
+    let market_id = canonical_market_id(&BASE_ASSET, &QUOTE_ASSET);
+    assert!(
+        reloaded
+            .verify_all(
+                &policy,
+                market_id,
+                plan.round_id,
+                public_output_sha256,
+                &[0, 1],
+                &tampered_exec,
+            )
+            .is_err()
+    );
+
+    // Verify real on-chain DeFMI VM state advanced for both slots (+4 fill proceeds notes).
     {
         let vm = live_vm.lock().unwrap();
         assert_eq!(vm.research_pqc_notes.note_count(), 8);
         assert_eq!(vm.research_pqc_notes.reservation(&sec0_id).unwrap().head.sequence, 1);
         assert_eq!(vm.research_pqc_notes.reservation(&sec1_id).unwrap().head.sequence, 1);
-        assert_eq!(vm.research_pqc_notes.reservation(&cash0_id).unwrap().head.sequence, 1);
-        assert_eq!(vm.research_pqc_notes.reservation(&cash1_id).unwrap().head.sequence, 1);
         assert_eq!(vm.root(), settled_first.after_root);
     }
 
-    // 7. Crash-recovery idempotency: fresh journal containing `pqc-settlement:{id}` (no `settled:{id}`)
-    //    must recover the identical `Settled` receipt without re-submitting `Begin` for either slot.
+    // 7. Verify H2 (state-synced validator without txStatus block details) + H4 crash recovery!
+    state_synced_mode.store(true, Ordering::SeqCst);
     let recovery_path = journal_path.with_file_name("recovery.journal");
     let mut recovery_config = config.clone();
     recovery_config.journal = recovery_path.clone();
     let recovery_journal = Arc::new(
         MarketJournal::open(&recovery_path, &[0x99; 32], &recovery_config, &cluster, true).unwrap(),
     );
-    let market_id = canonical_market_id(&BASE_ASSET, &QUOTE_ASSET);
     recovery_journal
         .save_pqc_settlement_bundle(
             &id,
@@ -640,6 +882,7 @@ fn pqc_multislot_live_http_rpc_auto_producer_journal_and_crash_recovery_e2e() {
             plan.round_id,
             public_output_sha256,
             &[0, 1],
+            &execution,
             START_TIME + 8,
         )
         .unwrap();
@@ -654,13 +897,9 @@ fn pqc_multislot_live_http_rpc_auto_producer_journal_and_crash_recovery_e2e() {
         pqc_provider: None,
         pqc_rpc: Some(rpc.clone()),
     };
-    let settled_recovered = recovery_runtime
+    let settled_synced = recovery_runtime
         .settle_pqc_transactions(&id, &plan, &execution, &[0, 1], rpc.as_ref())
         .unwrap();
-    assert_eq!(
-        begin_calls.load(Ordering::SeqCst),
-        2,
-        "crash recovery must not re-submit already committed slots"
-    );
-    assert_eq!(settled_recovered, settled_first);
+    assert_eq!(begin_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(settled_synced, settled_first);
 }

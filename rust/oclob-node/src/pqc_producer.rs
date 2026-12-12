@@ -1,19 +1,23 @@
-//! Producer wiring for `PqcMode::On` OCLOB settlement bundles.
+//! Distributed 7-node producer wiring for `PqcMode::On` OCLOB settlement bundles.
 //!
 //! Converts an agreed 7-node OCLOB matching round (`RoundPlan` + `AgreedRoundExecution`)
-//! together with each matched slot's live DeFMI PQC reservations and 7-node venue shares
-//! into a verified [`PqcRoundSettlementBundle`] carrying:
-//!   1. A single-circuit VOLE-in-the-head [`PqcMatchSettlementProof`] bound to
-//!      `(policy, market_id, canonical_match_id(round_id, slot, output))`.
-//!   2. Real 7-node shared-witness DeFMI PQC `Fill` proofs (`defmi::pqc_notes::venue`)
-//!      encoded into canonical `defmivm.issuePqcNote{Begin,ProofChunk,Commit}` JSON RPC
-//!      payloads (`defmi_avalanche_vm::research_pqc_notes::Action`) signed by the
-//!      deployment's governance quorum.
-//!
-//! The resulting bundle is verified with [`PqcRoundSettlementBundle::verify_all`] before
-//! being written durably to `MarketJournal` across bounded per-chunk / per-slot entries
-//! plus a crash-atomic manifest at `pqc-settlement:{id}`, where
-//! `NativeMarketRuntime::settle_pqc` consumes and submits it.
+//! into a verified [`PqcRoundSettlementBundle`] without pooling 7 nodes' secrets or
+//! plaintext reservation balances in one prover:
+//!   1. Runs 7 independent venue nodes over authenticated PQ TCP mesh channels
+//!      (`defmi::pqc_notes::venue::transport::{PqMeshChannel, draft_fill_node, prove_fill_node}`),
+//!      where each node holds ONLY its own `venue::Node`, its own transport `HybridSigningKey`,
+//!      and its own shares of the securities and cash reservations.
+//!   2. Proves the single-circuit OCLOB VOLEith binding (`PqcMatchSettlementProof`) tying
+//!      the certified `(trade_quantity, trade_price, notional)` directly to
+//!      `(market_id, match_id, securities_reservation, cash_reservation, defmi_statement_digest)`.
+//!   3. Encodes quorum-approved `defmivm.issuePqcNote{Begin,ProofChunk,Commit}` wire payloads
+//!      and verifies the entire bundle with `PqcRoundSettlementBundle::verify_all(..., execution)`.
+
+pub use crate::pqc_rpc::{
+    AvalanchePqcDefmiRpc, MAX_DEFMI_RPC_RESPONSE_BYTES, MAX_PRODUCER_RESPONSE_BYTES,
+    PinnedTlsJsonRpcClient, PinnedTlsPqcSettlementProvider, PqcDefmiRpc, PqcSettledSummary,
+    PqcSettlementProvider, submit_pqc_round_transactions,
+};
 
 use crate::edge_client::AgreedRoundExecution;
 use crate::executor::RoundPlan;
@@ -21,9 +25,11 @@ use crate::pqc_settlement::{
     PqcMatchSettlementProof, PqcRoundSettlementBundle, PqcSlotSettlement, canonical_market_id,
     canonical_match_id,
 };
-use defmi::avalanche::AvalancheRpcClient;
 use defmi::facility::QuorumApproval;
-use defmi::pqc_notes::venue::{self, Components, FillDraft, FillShares, FillTerms};
+use defmi::pqc_notes::venue::transport::{
+    NodeFillShares, PqMeshChannel, PqVenuePeer, draft_fill_node, prove_fill_node,
+};
+use defmi::pqc_notes::venue::{self, Components, FillTerms};
 use defmi::pqc_notes::{Digest512, Reservation};
 use defmi_avalanche_vm::research_pqc_notes::{
     Action, BasisRequest, PROOF_CHUNK_BYTES, ProofChunk, TransitionRequest,
@@ -31,13 +37,15 @@ use defmi_avalanche_vm::research_pqc_notes::{
 use defmi_avalanche_vm::transaction::TransactionEnvelope;
 use rand_core::OsRng;
 use sha2::{Digest, Sha256, Sha512};
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::TcpListener;
 use std::time::Duration;
+use zkfmi_crypto::hybrid::signature::HybridSigner;
 use zkfmi_crypto::mode::{DeploymentCryptoPolicy, ProofSecurity};
 use zkfmi_crypto::pqc_proof::AmountOpening;
+use zkfmi_crypto::traits::Signer as _;
 
 const PQC_OPERATION_ID_DOMAIN: &[u8] = b"OCLOB:PQC-FILL-OPERATION-ID:v1";
+const PQC_MESH_SESSION_DOMAIN: &[u8] = b"OCLOB:PQC-FILL-MESH-SESSION:v1";
 
 /// Deterministic 64-byte DeFMI PQC operation identifier bound to one agreed OCLOB slot.
 pub fn canonical_pqc_operation_id(
@@ -62,223 +70,34 @@ pub fn canonical_pqc_operation_id(
     Ok(Digest512::from_bytes(hash.finalize().into()))
 }
 
-/// JSON-RPC transport boundary used by `NativeMarketRuntime::settle_pqc` to submit
-/// `defmivm.issuePqcNote{Begin,ProofChunk,Commit}`, poll `defmivm.txStatus`, and verify
-/// `defmivm.pqcNoteReceipt`.
-pub trait PqcDefmiRpc: Send + Sync {
-    fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String>;
+/// One independent venue node's private share material for a single matched OCLOB slot.
+/// Each node holds ONLY its own index's shares; no node holds another node's shares or
+/// any plaintext reservation balance.
+pub struct DistributedNodeSlotShare<'a> {
+    pub securities_share: &'a Components,
+    pub cash_share: &'a Components,
 }
 
-/// Production DeFMI JSON-RPC adapter backed by [`defmi::avalanche::AvalancheRpcClient`].
-pub struct AvalanchePqcDefmiRpc {
-    client: AvalancheRpcClient,
+/// One independent venue node participating in the authenticated 7-node PQ TCP mesh.
+pub struct DistributedVenueNode {
+    pub venue_node: venue::Node,
+    pub transport_signer: HybridSigner,
 }
 
-impl AvalanchePqcDefmiRpc {
-    pub fn new(client: AvalancheRpcClient) -> Self {
-        Self { client }
-    }
-}
-
-impl PqcDefmiRpc for AvalanchePqcDefmiRpc {
-    fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
-        self.client.call(method, params)
-    }
-}
-
-fn post_json_rpc(
-    endpoint: &str,
-    method: &str,
-    params: serde_json::Value,
-    timeout: Duration,
-) -> Result<serde_json::Value, String> {
-    let trimmed = endpoint
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("PQC HTTP JSON-RPC endpoint must start with http://: {endpoint}"))?;
-    let (host_port, path) = match trimmed.find('/') {
-        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
-        None => (trimmed, "/"),
-    };
-    let body = serde_json::to_vec(&serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": method,
-        "params": params,
-    }))
-    .map_err(|e| e.to_string())?;
-    let mut stream = TcpStream::connect(host_port)
-        .map_err(|e| format!("failed to connect to PQC JSON-RPC endpoint {host_port}: {e}"))?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .and_then(|_| stream.set_write_timeout(Some(timeout)))
-        .map_err(|e| e.to_string())?;
-    let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream
-        .write_all(request.as_bytes())
-        .and_then(|_| stream.write_all(&body))
-        .and_then(|_| stream.flush())
-        .map_err(|e| format!("failed writing PQC JSON-RPC request: {e}"))?;
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("failed reading PQC JSON-RPC response: {e}"))?;
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or("malformed HTTP response from PQC JSON-RPC endpoint")?;
-    let header = std::str::from_utf8(&raw[..sep])
-        .map_err(|_| "non-UTF8 HTTP header from PQC JSON-RPC endpoint")?;
-    if !header.starts_with("HTTP/1.1 200") && !header.starts_with("HTTP/1.0 200") {
-        return Err(format!(
-            "PQC JSON-RPC endpoint returned non-200 status: {}",
-            header.lines().next().unwrap_or("unknown")
-        ));
-    }
-    let decoded_body = decode_http_body(header, &raw[sep + 4..])?;
-    let response: serde_json::Value = serde_json::from_slice(&decoded_body)
-        .map_err(|e| format!("invalid JSON-RPC body: {e}"))?;
-    if let Some(error) = response.get("error").filter(|e| !e.is_null()) {
-        return Err(format!("PQC JSON-RPC {method} error: {error}"));
-    }
-    response
-        .get("result")
-        .cloned()
-        .ok_or_else(|| format!("PQC JSON-RPC {method} response missing result"))
-}
-
-fn decode_http_body(header: &str, raw_body: &[u8]) -> Result<Vec<u8>, String> {
-    let is_chunked = header.lines().any(|line| {
-        let lower = line.to_ascii_lowercase();
-        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-    });
-    if !is_chunked {
-        return Ok(raw_body.to_vec());
-    }
-    let mut out = Vec::new();
-    let mut cursor = raw_body;
-    loop {
-        let line_end = cursor
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or("malformed chunked HTTP response")?;
-        let size_str = std::str::from_utf8(&cursor[..line_end])
-            .map_err(|_| "non-UTF8 chunk size")?
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let size = usize::from_str_radix(size_str, 16)
-            .map_err(|_| "invalid hex chunk size in HTTP response")?;
-        cursor = &cursor[line_end + 2..];
-        if size == 0 {
-            break;
-        }
-        if cursor.len() < size + 2 || &cursor[size..size + 2] != b"\r\n" {
-            return Err("truncated chunked HTTP response".into());
-        }
-        out.extend_from_slice(&cursor[..size]);
-        cursor = &cursor[size + 2..];
-    }
-    Ok(out)
-}
-
-/// HTTP JSON-RPC client implementing [`PqcDefmiRpc`] for live DeFMI endpoints.
-pub struct HttpPqcDefmiRpc {
-    endpoint: String,
-    timeout: Duration,
-}
-
-impl HttpPqcDefmiRpc {
-    pub fn new(endpoint: impl Into<String>, timeout: Duration) -> Self {
-        Self {
-            endpoint: endpoint.into(),
-            timeout,
-        }
-    }
-}
-
-impl PqcDefmiRpc for HttpPqcDefmiRpc {
-    fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
-        post_json_rpc(&self.endpoint, method, params, self.timeout)
-    }
-}
-
-/// HTTP JSON-RPC client implementing [`PqcSettlementProvider`] so `oclob-market-worker`
-/// automatically requests verified `PqcRoundSettlementBundle`s from a live PQC venue producer.
-pub struct HttpPqcSettlementProvider {
-    endpoint: String,
-    timeout: Duration,
-}
-
-impl HttpPqcSettlementProvider {
-    pub fn new(endpoint: impl Into<String>, timeout: Duration) -> Self {
-        Self {
-            endpoint: endpoint.into(),
-            timeout,
-        }
-    }
-}
-
-impl PqcSettlementProvider for HttpPqcSettlementProvider {
-    fn produce_round_bundle(
-        &self,
-        policy: &DeploymentCryptoPolicy,
-        base_asset: [u8; 32],
-        quote_asset: [u8; 32],
-        plan: &RoundPlan,
-        execution: &AgreedRoundExecution,
-        slots: &[usize],
-    ) -> Result<PqcRoundSettlementBundle, String> {
-        let result = post_json_rpc(
-            &self.endpoint,
-            "oclob.producePqcSettlementBundle",
-            serde_json::json!({
-                "policy": policy,
-                "baseAsset": hex::encode(base_asset),
-                "quoteAsset": hex::encode(quote_asset),
-                "plan": plan,
-                "execution": execution,
-                "slots": slots,
-            }),
-            self.timeout,
-        )?;
-        serde_json::from_value(result)
-            .map_err(|e| format!("invalid PqcRoundSettlementBundle from producer RPC: {e}"))
-    }
-}
-
-/// Production provider hook invoked automatically by `NativeMarketRuntime::settle_pqc`
-/// whenever a matched `PqcMode::On` round does not yet have a durable bundle in `MarketJournal`.
-pub trait PqcSettlementProvider: Send + Sync {
-    fn produce_round_bundle(
-        &self,
-        policy: &DeploymentCryptoPolicy,
-        base_asset: [u8; 32],
-        quote_asset: [u8; 32],
-        plan: &RoundPlan,
-        execution: &AgreedRoundExecution,
-        slots: &[usize],
-    ) -> Result<PqcRoundSettlementBundle, String>;
-}
-
-/// Live DeFMI PQC reservation state and 7-node shares for one matched OCLOB slot.
-pub struct PqcMatchedSlotInput<'a> {
+/// Per-slot public reservations and per-node share handles (len == 7, indexed by node).
+pub struct DistributedPqcSlotInput<'a> {
     pub slot: usize,
     pub securities_reservation: &'a Reservation,
     pub cash_reservation: &'a Reservation,
-    pub securities_shares: &'a [Components],
-    pub cash_shares: &'a [Components],
-    /// Buyer's remaining cash reservation balance prior to this matched slot.
-    pub buyer_initial_reserve_amount: u64,
+    pub node_shares: Vec<DistributedNodeSlotShare<'a>>,
 }
 
-/// Verified journal bundle together with each matched slot's updated 7-node venue drafts.
-pub struct PqcProducedRound {
-    pub bundle: PqcRoundSettlementBundle,
-    pub drafts: Vec<FillDraft>,
+/// Stateful canonical-root reader & quorum authorizer for sequential DeFMI PQC actions
+/// (`Begin` -> `ProofChunk*` -> `Commit`), ensuring every transaction chains cleanly off
+/// the preceding canonical root.
+pub trait PqcActionAuthorizer {
+    fn current_canonical_root(&mut self) -> Result<[u8; 32], String>;
+    fn approve_action(&mut self, action: &Action) -> Result<([u8; 32], QuorumApproval), String>;
 }
 
 fn encode_action_params(
@@ -291,18 +110,126 @@ fn encode_action_params(
     Ok(envelope.params)
 }
 
-/// Stateful canonical-root reader & quorum authorizer for sequential DeFMI PQC actions
-/// (`Begin` -> `ProofChunk*` -> `Commit`), ensuring every transaction chains cleanly off
-/// the preceding canonical root.
-pub trait PqcActionAuthorizer {
-    fn current_canonical_root(&mut self) -> Result<[u8; 32], String>;
-    fn approve_action(&mut self, action: &Action) -> Result<([u8; 32], QuorumApproval), String>;
+fn mesh_session_id(operation_id: Digest512, phase: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(PQC_MESH_SESSION_DOMAIN);
+    hash.update(operation_id.as_bytes());
+    hash.update(phase);
+    hash.finalize().into()
 }
 
-/// Produce and verify a complete [`PqcRoundSettlementBundle`] from an agreed OCLOB
-/// matching round, generating both the single-circuit OCLOB VOLEith match proof and the
-/// 7-node shared-witness DeFMI PQC `Fill` proof + quorum-approved `Begin`/`Chunk`/`Commit`
-/// RPC payloads for every matched slot.
+/// Execute distributed 7-node `draft_fill_node` + `prove_fill_node` over authenticated PQ
+/// TCP mesh sockets so each node processes ONLY its own share and transport key.
+fn run_distributed_fill_mesh(
+    policy: &DeploymentCryptoPolicy,
+    fill_terms: &FillTerms<'_>,
+    venue_nodes: &[DistributedVenueNode],
+    node_shares: &[DistributedNodeSlotShare<'_>],
+    amount_shares: &[Components],
+    price_shares: &[Components],
+) -> Result<(defmi::pqc_notes::TransitionStatement, Vec<u8>), String> {
+    let parties = venue::ACCESS.parties;
+    if venue_nodes.len() != parties
+        || node_shares.len() != parties
+        || amount_shares.len() != parties
+        || price_shares.len() != parties
+    {
+        return Err(format!("distributed PQC fill requires exactly {parties} venue nodes"));
+    }
+
+    let listeners: Vec<TcpListener> = (0..parties)
+        .map(|_| TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let endpoints: Vec<PqVenuePeer> = listeners
+        .iter()
+        .enumerate()
+        .map(|(index, l)| -> Result<PqVenuePeer, String> {
+            Ok(PqVenuePeer {
+                index,
+                addr: l.local_addr().map_err(|e| e.to_string())?,
+                signing_public_key: venue_nodes[index].transport_signer.public_key(),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let session_id = mesh_session_id(fill_terms.operation_id, b"fill");
+    let timeout = Duration::from_secs(120);
+    let reservations = [
+        fill_terms.securities.clone(),
+        fill_terms.cash.clone(),
+    ];
+
+    let results: Vec<(defmi::pqc_notes::TransitionStatement, Vec<u8>)> =
+        std::thread::scope(|scope| {
+            let handles = listeners
+                .into_iter()
+                .enumerate()
+                .map(|(idx, listener)| {
+                    let node = &venue_nodes[idx];
+                    let share = &node_shares[idx];
+                    let amt = &amount_shares[idx];
+                    let prc = &price_shares[idx];
+                    let peers = &endpoints;
+                    let res_pair = &reservations;
+                    scope.spawn(move || -> Result<(defmi::pqc_notes::TransitionStatement, Vec<u8>), String> {
+                        let mut channel = PqMeshChannel::connect(
+                            idx,
+                            session_id,
+                            &node.transport_signer,
+                            &listener,
+                            peers,
+                            timeout,
+                        )?;
+                        let input = NodeFillShares {
+                            securities: share.securities_share.as_slice(),
+                            cash: share.cash_share.as_slice(),
+                            amount: amt.as_slice(),
+                            price: prc.as_slice(),
+                        };
+                        let (statement, _own_out, _draft_traffic) = draft_fill_node(
+                            policy,
+                            fill_terms,
+                            idx,
+                            &node.venue_node,
+                            input,
+                            &mut channel,
+                            &mut OsRng,
+                        )?;
+                        let (proof, _prove_traffic) = prove_fill_node(
+                            &statement,
+                            res_pair,
+                            idx,
+                            &node.venue_node,
+                            input,
+                            &mut channel,
+                            &mut OsRng,
+                        )?;
+                        Ok((statement, proof))
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .map_err(|_| "distributed PQC venue node thread panicked".to_owned())?
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+
+    let (first_stmt, first_proof) = &results[0];
+    if results
+        .iter()
+        .any(|(s, p)| s != first_stmt || p != first_proof)
+    {
+        return Err("distributed 7-node PQC venue nodes disagreed on Fill statement or proof".into());
+    }
+    Ok((first_stmt.clone(), first_proof.clone()))
+}
+
+/// Produce and verify a complete [`PqcRoundSettlementBundle`] using the distributed 7-node
+/// PQ TCP mesh prover (`draft_fill_node` + `prove_fill_node`). No single node holds 7 shares
+/// and no plaintext reservation balance is passed into the producer.
 #[allow(clippy::too_many_arguments)]
 pub fn produce_pqc_round_settlement_bundle(
     policy: &DeploymentCryptoPolicy,
@@ -311,10 +238,10 @@ pub fn produce_pqc_round_settlement_bundle(
     plan: &RoundPlan,
     execution: &AgreedRoundExecution,
     slots: &[usize],
-    venue_nodes: &[venue::Node],
-    slot_inputs: &[PqcMatchedSlotInput<'_>],
+    venue_nodes: &[DistributedVenueNode],
+    slot_inputs: &[DistributedPqcSlotInput<'_>],
     action_authorizer: &mut impl PqcActionAuthorizer,
-) -> Result<PqcProducedRound, String> {
+) -> Result<PqcRoundSettlementBundle, String> {
     policy
         .require_proof_security(ProofSecurity::PostQuantum)
         .map_err(|_| "PQC settlement producer requires PqcMode::On".to_owned())?;
@@ -335,11 +262,10 @@ pub fn produce_pqc_round_settlement_bundle(
     }
     let market_id = canonical_market_id(&base_asset, &quote_asset);
     let mut produced_slots = Vec::with_capacity(slots.len());
-    let mut drafts = Vec::with_capacity(slots.len());
 
     for (expected_slot, input) in slots.iter().zip(slot_inputs.iter()) {
         if input.slot != *expected_slot {
-            return Err("PqcMatchedSlotInput slot index mismatch".into());
+            return Err("DistributedPqcSlotInput slot index mismatch".into());
         }
         let slot_result = execution
             .result
@@ -363,38 +289,15 @@ pub fn produce_pqc_round_settlement_bundle(
         let notional = quantity
             .checked_mul(price)
             .ok_or("OCLOB PQC fill quantity * price overflow")?;
-        let remaining_reserve = input
-            .buyer_initial_reserve_amount
-            .checked_sub(notional)
-            .ok_or("buyer cash reservation insufficient for matched fill notional")?;
 
-        // 1. Single-circuit OCLOB VOLEith settlement proof bound to (market_id, match_id).
-        let match_id = canonical_match_id(plan.round_id, *expected_slot, output);
-        let match_proof = PqcMatchSettlementProof::prove(
-            policy.clone(),
-            market_id,
-            match_id,
-            AmountOpening::generate(quantity).map_err(|e| e.to_string())?,
-            AmountOpening::generate(price).map_err(|e| e.to_string())?,
-            AmountOpening::generate(input.buyer_initial_reserve_amount)
-                .map_err(|e| e.to_string())?,
-            AmountOpening::generate(remaining_reserve).map_err(|e| e.to_string())?,
-            AmountOpening::generate(notional).map_err(|e| e.to_string())?,
-        )?;
-
-        // 2. Real 7-node shared-witness DeFMI PQC Fill draft & VOLEith proof.
+        // 1. Distributed 7-node PQ TCP mesh Fill draft & VOLEith proof (proves reserve
+        //    sufficiency and exact cash == quantity * price without exposing balances).
         let operation_id =
             canonical_pqc_operation_id(policy, market_id, plan.round_id, *expected_slot, output)?;
         let slot_u16 = u16::try_from(*expected_slot)
             .map_err(|_| "matched slot exceeds u16 range".to_owned())?;
         let amount_shares = venue::deal_number(quantity, &mut OsRng)?;
         let price_shares = venue::deal_number(price, &mut OsRng)?;
-        let fill_shares = FillShares {
-            securities: input.securities_shares,
-            cash: input.cash_shares,
-            amount: &amount_shares,
-            price: &price_shares,
-        };
         let canonical_parent = action_authorizer.current_canonical_root()?;
         let fill_terms = FillTerms {
             canonical_parent,
@@ -405,25 +308,33 @@ pub fn produce_pqc_round_settlement_bundle(
             securities: input.securities_reservation,
             cash: input.cash_reservation,
         };
-        let fill_draft =
-            venue::draft_fill(policy, &fill_terms, venue_nodes, &fill_shares, &mut OsRng)?;
-        let (reported_qty, reported_cash) = venue::read_report(&fill_draft.report)?;
-        if reported_qty != quantity || reported_cash != notional {
-            return Err("7-node PQC fill report disagrees with agreed OCLOB execution".into());
-        }
-        let statement_digest = fill_draft.statement.digest()?;
-        let (fill_proof, _) = venue::prove_fill(
-            &fill_draft.statement,
-            &[
-                input.securities_reservation.clone(),
-                input.cash_reservation.clone(),
-            ],
+        let (fill_statement, fill_proof) = run_distributed_fill_mesh(
+            policy,
+            &fill_terms,
             venue_nodes,
-            &fill_shares,
-            &mut OsRng,
+            &input.node_shares,
+            &amount_shares,
+            &price_shares,
         )?;
+        let statement_digest = fill_statement.digest()?;
+
+        // 2. Single-circuit OCLOB VOLEith settlement proof bound directly to agreed
+        //    (quantity, price, notional), Fill reservation IDs, and DeFMI statement_digest.
+        let match_id = canonical_match_id(plan.round_id, *expected_slot, output);
+        let match_proof = PqcMatchSettlementProof::prove(
+            policy.clone(),
+            market_id,
+            match_id,
+            *input.securities_reservation.head.reservation_id.as_bytes(),
+            *input.cash_reservation.head.reservation_id.as_bytes(),
+            *statement_digest.as_bytes(),
+            AmountOpening::generate(quantity).map_err(|e| e.to_string())?,
+            AmountOpening::generate(price).map_err(|e| e.to_string())?,
+            AmountOpening::generate(notional).map_err(|e| e.to_string())?,
+        )?;
+
         let transition_request = TransitionRequest::new(
-            fill_draft.statement.clone(),
+            fill_statement,
             BasisRequest::Reservations {
                 reservation_ids: vec![
                     input.securities_reservation.head.reservation_id,
@@ -467,7 +378,6 @@ pub fn produce_pqc_round_settlement_bundle(
             chunk_params,
             commit_params,
         });
-        drafts.push(fill_draft);
     }
 
     let bundle = PqcRoundSettlementBundle {
@@ -475,190 +385,8 @@ pub fn produce_pqc_round_settlement_bundle(
         public_output_sha256: output,
         slots: produced_slots,
     };
-    bundle.verify_all(policy, market_id, plan.round_id, output, slots)?;
-    Ok(PqcProducedRound { bundle, drafts })
-}
-
-/// Canonical receipt summary returned after all matched slots of a `PqcMode::On` round
-/// have been accepted on DeFMI and verified via `defmivm.pqcNoteReceipt`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PqcSettledSummary {
-    pub transaction_id: String,
-    pub block_id: String,
-    pub before_root: [u8; 32],
-    pub after_root: [u8; 32],
-    pub height: u64,
-    pub statement: [u8; 32],
-}
-
-fn poll_pqc_tx_accepted(
-    client: &dyn PqcDefmiRpc,
-    tx_id: &str,
-) -> Result<serde_json::Value, String> {
-    for _ in 0..120 {
-        let status = client.call("defmivm.txStatus", serde_json::json!({ "txID": tx_id }))?;
-        match status.get("status").and_then(|v| v.as_str()) {
-            Some("accepted") => return Ok(status),
-            Some("rejected") => {
-                return Err(format!(
-                    "DeFMI rejected PQC note transaction {tx_id}: {}",
-                    status
-                        .get("reason")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unspecified")
-                ));
-            }
-            Some("pending" | "processing" | "unknown") => {
-                std::thread::sleep(Duration::from_millis(250));
-            }
-            other => {
-                return Err(format!(
-                    "DeFMI returned unexpected txStatus {other:?} for {tx_id}"
-                ));
-            }
-        }
-    }
-    Err(format!(
-        "timed out waiting for DeFMI PQC tx {tx_id} acceptance"
-    ))
-}
-
-fn verify_pqc_note_receipt(
-    client: &dyn PqcDefmiRpc,
-    slot_tx: &PqcSlotSettlement,
-) -> Result<bool, String> {
-    let receipt_resp = client.call(
-        "defmivm.pqcNoteReceipt",
-        serde_json::json!({ "operationId": slot_tx.operation_id_hex }),
-    )?;
-    let Some(receipt_obj) = receipt_resp.get("receipt").filter(|r| r.is_object()) else {
-        return Ok(false);
-    };
-    let actual_stmt = receipt_obj
-        .get("statementDigest")
-        .and_then(|v| v.as_str())
-        .ok_or("DeFMI pqcNoteReceipt missing statementDigest")?;
-    if actual_stmt != slot_tx.statement_digest_hex {
-        return Err("DeFMI pqcNoteReceipt statementDigest mismatch".into());
-    }
-    let actual_proof = receipt_obj
-        .get("proofSha512")
-        .and_then(|v| v.as_str())
-        .ok_or("DeFMI pqcNoteReceipt missing proofSha512")?;
-    if actual_proof != slot_tx.proof_sha512_hex {
-        return Err("DeFMI pqcNoteReceipt proofSha512 mismatch".into());
-    }
-    Ok(true)
-}
-
-fn decode_status_root(status: &serde_json::Value, field: &str) -> Result<[u8; 32], String> {
-    let hex_str = status
-        .get(field)
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| format!("accepted txStatus missing {field}"))?;
-    let bytes = hex::decode(hex_str).map_err(|e| e.to_string())?;
-    bytes
-        .try_into()
-        .map_err(|_| format!("accepted txStatus {field} is not 32 bytes"))
-}
-
-/// Submit every slot of a verified [`PqcRoundSettlementBundle`] over `client`, skipping any
-/// slot whose verified `pqcNoteReceipt` is already committed on-chain (crash-recovery safe).
-pub fn submit_pqc_round_transactions(
-    bundle: &PqcRoundSettlementBundle,
-    round_id: [u8; 32],
-    output: [u8; 32],
-    client: &dyn PqcDefmiRpc,
-) -> Result<PqcSettledSummary, String> {
-    use defmi_avalanche_vm::research_pqc_notes::{BEGIN_METHOD, COMMIT_METHOD};
-
-    let mut last_tx_id = String::new();
-    let mut last_block_id = String::new();
-    let mut last_height = 0u64;
-    let mut first_before_root = [0u8; 32];
-    let mut last_after_root = [0u8; 32];
-    let mut combined_stmt = Sha256::new();
-    combined_stmt.update(b"OCLOB:PQC-SETTLED-ROUND:v1");
-    combined_stmt.update(round_id);
-    combined_stmt.update(output);
-
-    for (idx, slot_tx) in bundle.slots.iter().enumerate() {
-        let (commit_tx_id, commit_status, begin_status) = if verify_pqc_note_receipt(client, slot_tx)?
-        {
-            let commit_env =
-                TransactionEnvelope::new(COMMIT_METHOD, slot_tx.commit_params.clone())?;
-            let commit_tx_id = commit_env.id()?.to_string();
-            let commit_status = poll_pqc_tx_accepted(client, &commit_tx_id)?;
-            let begin_status = if idx == 0 {
-                let begin_env =
-                    TransactionEnvelope::new(BEGIN_METHOD, slot_tx.begin_params.clone())?;
-                Some(poll_pqc_tx_accepted(client, &begin_env.id()?.to_string())?)
-            } else {
-                None
-            };
-            (commit_tx_id, commit_status, begin_status)
-        } else {
-            let begin_resp =
-                client.call("defmivm.issuePqcNoteBegin", slot_tx.begin_params.clone())?;
-            let begin_tx_id = begin_resp
-                .get("txID")
-                .and_then(|v| v.as_str())
-                .ok_or("defmivm.issuePqcNoteBegin missing txID")?;
-            let begin_status = poll_pqc_tx_accepted(client, begin_tx_id)?;
-            for chunk in &slot_tx.chunk_params {
-                let chunk_resp = client.call("defmivm.issuePqcNoteProofChunk", chunk.clone())?;
-                let chunk_tx_id = chunk_resp
-                    .get("txID")
-                    .and_then(|v| v.as_str())
-                    .ok_or("defmivm.issuePqcNoteProofChunk missing txID")?;
-                poll_pqc_tx_accepted(client, chunk_tx_id)?;
-            }
-            let commit_resp =
-                client.call("defmivm.issuePqcNoteCommit", slot_tx.commit_params.clone())?;
-            let commit_tx_id = commit_resp
-                .get("txID")
-                .and_then(|v| v.as_str())
-                .ok_or("defmivm.issuePqcNoteCommit missing txID")?
-                .to_owned();
-            let commit_status = poll_pqc_tx_accepted(client, &commit_tx_id)?;
-            if !verify_pqc_note_receipt(client, slot_tx)? {
-                return Err(format!(
-                    "DeFMI PQC note commit did not produce a verified receipt for operation {}",
-                    slot_tx.operation_id_hex
-                ));
-            }
-            (commit_tx_id, commit_status, Some(begin_status))
-        };
-
-        if idx == 0 {
-            if let Some(bs) = begin_status {
-                if let Ok(root) = decode_status_root(&bs, "beforeRoot") {
-                    first_before_root = root;
-                }
-            }
-        }
-        last_tx_id = commit_tx_id;
-        last_block_id = commit_status
-            .get("blockID")
-            .and_then(|v| v.as_str())
-            .ok_or("accepted txStatus missing blockID")?
-            .to_owned();
-        last_height = commit_status
-            .get("height")
-            .and_then(|v| v.as_u64())
-            .ok_or("accepted txStatus missing height")?;
-        last_after_root = decode_status_root(&commit_status, "afterRoot")?;
-        combined_stmt.update(slot_tx.statement_digest()?.as_bytes());
-    }
-
-    Ok(PqcSettledSummary {
-        transaction_id: last_tx_id,
-        block_id: last_block_id,
-        before_root: first_before_root,
-        after_root: last_after_root,
-        height: last_height,
-        statement: combined_stmt.finalize().into(),
-    })
+    bundle.verify_all(policy, market_id, plan.round_id, output, slots, execution)?;
+    Ok(bundle)
 }
 
 #[cfg(test)]
