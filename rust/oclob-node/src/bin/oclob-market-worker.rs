@@ -44,9 +44,8 @@ fn run() -> Result<(), String> {
     let initialize = args.first().is_some_and(|a| a == "--initialize");
     config.require_deployment_policy(&cluster)?;
     MarketJournal::preflight(&config.journal, &config, &cluster, initialize)?;
-    oclob_node::deployment_policy::require_proof_backend(
+    oclob_node::deployment_policy::require_installed_proof_backend(
         &config.deployment_crypto_policy,
-        zkfmi_crypto::mode::ProofSecurity::Classical,
     )?;
     let key = load_secret_32(&config.journal_key).map_err(err)?;
     let journal = Arc::new(MarketJournal::open(

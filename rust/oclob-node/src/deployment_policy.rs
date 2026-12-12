@@ -7,7 +7,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use zkfmi_crypto::mode::{DeploymentCryptoPolicy, ProofSecurity};
+use zkfmi_crypto::{
+    backend::Provider,
+    mode::{DeploymentCryptoPolicy, PqcMode, ProofSecurity},
+    suite::{Suite, SuiteId},
+    traits::CryptoProvider,
+};
 
 const MAX_POLICY_BYTES: u64 = 512;
 pub const STATE_POLICY_FILE: &str = "deployment-crypto-policy.bin";
@@ -23,11 +28,27 @@ pub fn require_same(
         .map_err(|_| "deployment cryptographic policies do not match".to_owned())
 }
 
-/// Existing OCLOB proof issuance is Pedersen/Bulletproofs/FROST based.  Every
-/// current dispatch site calls this with `Classical`; an `On` deployment must
-/// therefore stop before any proof state, key, or financial journal is opened.
-/// A future backend must pass its reviewed security class from the actual
-/// dispatch implementation rather than changing a configuration flag.
+/// Select and verify the installed proof backend matching `policy`.
+/// Under `PqcMode::On`, resolves the actual `VoleIthShake256V1` verifier from
+/// `Provider::rustcrypto()` so a missing PQ backend fails closed.
+pub fn require_installed_proof_backend(
+    policy: &DeploymentCryptoPolicy,
+) -> Result<ProofSecurity, String> {
+    let security = match policy.mode {
+        PqcMode::Off => ProofSecurity::Classical,
+        PqcMode::On => {
+            let provider = Provider::rustcrypto().map_err(|e| e.to_string())?;
+            provider
+                .proof_verifier(Suite::new(SuiteId::VoleIthShake256V1))
+                .map_err(|_| "VOLE-in-the-head PQC proof backend is not installed".to_owned())?;
+            ProofSecurity::PostQuantum
+        }
+    };
+    require_proof_backend(policy, security)?;
+    Ok(security)
+}
+
+/// Check that the supplied proof backend security class satisfies `policy`.
 pub fn require_proof_backend(
     policy: &DeploymentCryptoPolicy,
     security: ProofSecurity,

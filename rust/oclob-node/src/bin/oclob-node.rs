@@ -86,6 +86,9 @@ fn run() -> Result<(), String> {
         &cluster.deployment_crypto_policy,
         &config.deployment_crypto_policy,
     )?;
+    oclob_node::deployment_policy::require_installed_proof_backend(
+        &config.deployment_crypto_policy,
+    )?;
     let store_marker = oclob_node::deployment_policy::marker_next_to(&config.share_store)?;
     oclob_node::deployment_policy::initialize_fresh_state(
         &store_marker,
@@ -108,10 +111,6 @@ fn run() -> Result<(), String> {
             &[&config.proof_state_file, proof_state_parent],
         )?;
     }
-    oclob_node::deployment_policy::require_proof_backend(
-        &config.deployment_crypto_policy,
-        zkfmi_crypto::mode::ProofSecurity::Classical,
-    )?;
     let share_key = NodeDecryptionKey::from_raw(
         load_hybrid_kem_seed(&config.share_private_key).map_err(|error| error.to_string())?,
     )

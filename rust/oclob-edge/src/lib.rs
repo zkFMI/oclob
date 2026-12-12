@@ -9,7 +9,6 @@
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use curve25519_dalek::constants::RISTRETTO_BASEPOINT_POINT;
 use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
 use curve25519_dalek::scalar::Scalar;
 use oclob_core::application_crypto::{Signature, Signer, SigningKey, VerifyingKey};
@@ -58,7 +57,9 @@ const SETTLEMENT_CAPABILITY_ENVELOPE_DOMAIN: &[u8] = b"OCLOB:THRESHOLD-SETTLEMEN
 const SETTLEMENT_CAPABILITY_CLEAR_DOMAIN: &[u8] = b"OCLOB:SETTLEMENT-CAPABILITY-CLEAR:v2";
 const PREAUTHORIZED_SETTLEMENT_DOMAIN: &[u8] = b"OCLOB:PREAUTHORIZED-SETTLEMENT:v2";
 const RESERVATION_AUTHORITY_CLEAR_DOMAIN: &[u8] = b"OCLOB:RESERVATION-AUTHORITY:v3";
-const VERSION: u16 = 7;
+const SETTLEMENT_KEY_DIGEST_DOMAIN: &[u8] = b"OCLOB:SETTLEMENT-KEY-DIGEST:v2";
+const SETTLEMENT_KEY_SHARE_COMMIT_DOMAIN: &[u8] = b"OCLOB:SETTLEMENT-KEY-SHARE-COMMIT:v2";
+const VERSION: u16 = 8;
 
 /// Public information sent to the ordering coordinator. The field commitments
 /// are hiding Pedersen commitments; they cannot be brute-forced like plain
@@ -79,8 +80,15 @@ pub struct EdgeOrderManifest {
     #[serde(default)]
     pub reservation_admission_digest: Digest32,
     pub settlement_capability_commitment: Digest32,
+    /// Salted SHA-256 commitment to the threshold-shared settlement envelope key.
+    /// Replaces discrete-log Feldman commitments so harvest-now-decrypt-later
+    /// attackers cannot recover the ChaCha20-Poly1305 key from the public manifest.
     #[serde(default)]
-    pub settlement_key_commitments: [[u8; 32]; SETTLEMENT_KEY_COEFFICIENTS],
+    pub settlement_key_digest: Digest32,
+    /// Per-party salted SHA-256 commitments to each Shamir evaluation of the
+    /// settlement envelope key, verified by each MPC node upon share delivery.
+    #[serde(default)]
+    pub settlement_key_share_commitments: [Digest32; MPC_PARTIES],
     pub field_commitments: [[[u8; 32]; VSS_COEFFICIENTS]; MATCH_FIELD_COUNT],
     /// VSS commitments for the venue-handle scalar and pre-authorized reserve.
     /// They are populated only by the settlement-capable constructor.
@@ -140,15 +148,9 @@ impl EdgeOrderManifest {
         {
             return Err(EdgeError::Manifest);
         }
-        let mut settlement_key_points = Vec::with_capacity(SETTLEMENT_KEY_COEFFICIENTS);
-        for commitment in &self.settlement_key_commitments {
-            settlement_key_points.push(
-                CompressedRistretto(*commitment)
-                    .decompress()
-                    .ok_or(EdgeError::Manifest)?,
-            );
-        }
-        if settlement_key_points[0] == RistrettoPoint::default() {
+        if self.settlement_key_digest == [0; 32]
+            || self.settlement_key_share_commitments.contains(&[0; 32])
+        {
             return Err(EdgeError::Manifest);
         }
         let key = VerifyingKey::from_bytes(&self.signer).map_err(|_| EdgeError::Signature)?;
@@ -173,7 +175,8 @@ impl EdgeOrderManifest {
         body.extend_from_slice(&self.source_order_commitment);
         body.extend_from_slice(&self.reservation_admission_digest);
         body.extend_from_slice(&self.settlement_capability_commitment);
-        for commitment in &self.settlement_key_commitments {
+        body.extend_from_slice(&self.settlement_key_digest);
+        for commitment in &self.settlement_key_share_commitments {
             body.extend_from_slice(commitment);
         }
         for field in &self.field_commitments {
@@ -516,7 +519,7 @@ impl SealedPartyShare {
     }
 }
 
-/// One Feldman-verifiable evaluation of the random capability key polynomial.
+/// One hash-committed Shamir evaluation of the random capability key polynomial.
 /// It is encrypted at rest on one MPC node and may cross the wire in clear only
 /// inside a fixed-size mutually authenticated response after that node has
 /// durably recorded an authorized MPC result.
@@ -527,6 +530,8 @@ pub struct CapabilityKeyShare {
     order_commitment: OrderCommitment,
     capability_commitment: Digest32,
     value: [u8; 32],
+    share_salt: [u8; 32],
+    key_salt: [u8; 32],
     signer: Digest32,
     signature: Vec<u8>,
 }
@@ -546,6 +551,8 @@ impl fmt::Debug for CapabilityKeyShare {
 impl Drop for CapabilityKeyShare {
     fn drop(&mut self) {
         self.value.fill(0);
+        self.share_salt.fill(0);
+        self.key_salt.fill(0);
     }
 }
 
@@ -587,18 +594,12 @@ impl CapabilityKeyShare {
         {
             return Err(EdgeError::CapabilityKeyShare);
         }
-        let scalar = canonical_scalar(self.value).map_err(|_| EdgeError::CapabilityKeyShare)?;
-        let x = Scalar::from(u64::from(self.party) + 1);
-        let mut expected = RistrettoPoint::default();
-        let mut power = Scalar::ONE;
-        for commitment in &manifest.settlement_key_commitments {
-            let point = CompressedRistretto(*commitment)
-                .decompress()
-                .ok_or(EdgeError::CapabilityKeyShare)?;
-            expected += point * power;
-            power *= x;
-        }
-        if RISTRETTO_BASEPOINT_POINT * scalar != expected {
+        let _scalar = canonical_scalar(self.value).map_err(|_| EdgeError::CapabilityKeyShare)?;
+        if self.share_salt == [0; 32]
+            || self.key_salt == [0; 32]
+            || settlement_key_share_commitment(self.party, &self.value, &self.share_salt)
+                != manifest.settlement_key_share_commitments[usize::from(self.party)]
+        {
             return Err(EdgeError::CapabilityKeyShare);
         }
         let key = VerifyingKey::from_bytes(&self.signer).map_err(|_| EdgeError::Signature)?;
@@ -616,6 +617,8 @@ impl CapabilityKeyShare {
             &self.order_commitment.0,
             &self.capability_commitment,
             &self.value,
+            &self.share_salt,
+            &self.key_salt,
             &self.signer,
         ]
         .concat()
@@ -709,11 +712,15 @@ impl SealedCapabilityKeyShare {
 
 /// Reconstructed only after three signed node releases. This type is neither
 /// serializable nor printable and clears its key bytes on drop.
-pub struct SettlementCapabilityKey([u8; 32]);
+pub struct SettlementCapabilityKey {
+    key: [u8; 32],
+    salt: [u8; 32],
+}
 
 impl Drop for SettlementCapabilityKey {
     fn drop(&mut self) {
-        self.0.fill(0);
+        self.key.fill(0);
+        self.salt.fill(0);
     }
 }
 
@@ -793,14 +800,12 @@ impl SealedSettlementCapability {
         {
             return Err(EdgeError::Envelope);
         }
-        let scalar = canonical_scalar(key.0).map_err(|_| EdgeError::CapabilityKeyShare)?;
-        if (RISTRETTO_BASEPOINT_POINT * scalar).compress().to_bytes()
-            != manifest.settlement_key_commitments[0]
-        {
+        let _scalar = canonical_scalar(key.key).map_err(|_| EdgeError::CapabilityKeyShare)?;
+        if settlement_key_digest(&key.key, &key.salt) != manifest.settlement_key_digest {
             return Err(EdgeError::CapabilityKeyShare);
         }
         let mut clear = decrypt(
-            &key.0,
+            &key.key,
             &self.nonce,
             &self.ciphertext,
             &settlement_envelope_aad(self),
@@ -934,14 +939,12 @@ impl SealedReservationAuthority {
         {
             return Err(EdgeError::Envelope);
         }
-        let scalar = canonical_scalar(key.0).map_err(|_| EdgeError::CapabilityKeyShare)?;
-        if (RISTRETTO_BASEPOINT_POINT * scalar).compress().to_bytes()
-            != manifest.settlement_key_commitments[0]
-        {
+        let _scalar = canonical_scalar(key.key).map_err(|_| EdgeError::CapabilityKeyShare)?;
+        if settlement_key_digest(&key.key, &key.salt) != manifest.settlement_key_digest {
             return Err(EdgeError::CapabilityKeyShare);
         }
         let mut clear = decrypt(
-            &key.0,
+            &key.key,
             &envelope.nonce,
             &envelope.ciphertext,
             &settlement_envelope_aad(envelope),
@@ -1271,22 +1274,31 @@ impl EdgeOrderBundle {
             }
         }
         let settlement_key_scalar = random_nonzero_scalar(rng);
+        let settlement_key_bytes = settlement_key_scalar.to_bytes();
+        let settlement_key_salt = random_nonzero_salt(rng);
+        let settlement_key_digest =
+            settlement_key_digest(&settlement_key_bytes, &settlement_key_salt);
         let settlement_key_coefficients = [
             settlement_key_scalar,
             Scalar::random(&mut *rng),
             Scalar::random(&mut *rng),
         ];
-        let settlement_key_commitments = settlement_key_coefficients.map(|coefficient| {
-            (RISTRETTO_BASEPOINT_POINT * coefficient)
-                .compress()
-                .to_bytes()
-        });
         let settlement_key_evaluations: [Scalar; MPC_PARTIES] = std::array::from_fn(|party| {
             evaluate(
                 &settlement_key_coefficients,
                 Scalar::from((party + 1) as u64),
             )
         });
+        let settlement_key_share_salts: [[u8; 32]; MPC_PARTIES] =
+            std::array::from_fn(|_| random_nonzero_salt(rng));
+        let settlement_key_share_commitments: [Digest32; MPC_PARTIES] =
+            std::array::from_fn(|party| {
+                settlement_key_share_commitment(
+                    party as u16,
+                    &settlement_key_evaluations[party].to_bytes(),
+                    &settlement_key_share_salts[party],
+                )
+            });
         let signer_public = signer.verifying_key().to_bytes();
         let mut manifest = EdgeOrderManifest {
             version: VERSION,
@@ -1297,7 +1309,8 @@ impl EdgeOrderBundle {
             source_order_commitment: order.commitment().0,
             reservation_admission_digest,
             settlement_capability_commitment,
-            settlement_key_commitments,
+            settlement_key_digest,
+            settlement_key_share_commitments,
             field_commitments,
             settlement_proof_enabled: handle.is_some(),
             settlement_field_commitments,
@@ -1343,6 +1356,8 @@ impl EdgeOrderBundle {
                 order_commitment: commitment,
                 capability_commitment: settlement_capability_commitment,
                 value: settlement_key_evaluations[party].to_bytes(),
+                share_salt: settlement_key_share_salts[party],
+                key_salt: settlement_key_salt,
                 signer: signer_public,
                 signature: Vec::new(),
             };
@@ -1366,7 +1381,10 @@ impl EdgeOrderBundle {
             sealed_capability_key_shares: sealed_capability_keys.try_into().map_err(|_| {
                 EdgeError::Crypto("seven capability-key envelopes were not produced".into())
             })?,
-            settlement_capability_key: SettlementCapabilityKey(settlement_key_scalar.to_bytes()),
+            settlement_capability_key: SettlementCapabilityKey {
+                key: settlement_key_bytes,
+                salt: settlement_key_salt,
+            },
             constant_blindings,
         })
     }
@@ -1419,7 +1437,7 @@ impl EdgeOrderBundle {
             ciphertext: Vec::new(),
         };
         let ciphertext = encrypt(
-            &self.settlement_capability_key.0,
+            &self.settlement_capability_key.key,
             &nonce,
             &clear,
             &settlement_envelope_aad(&envelope),
@@ -1525,8 +1543,31 @@ fn preauthorized_settlement_commitment(permit_digest: Digest32) -> Digest32 {
         .into()
 }
 
+/// Evaluate the unique degree-(threshold - 1) Lagrange polynomial through `basis`
+/// at `x_target`, used to check that all shares lie on one consistent Shamir polynomial.
+fn interpolate_at(basis: &[(Scalar, Scalar)], x_target: Scalar) -> Scalar {
+    let mut acc = Scalar::ZERO;
+    for (i, (x_i, y_i)) in basis.iter().enumerate() {
+        let mut num = Scalar::ONE;
+        let mut den = Scalar::ONE;
+        for (j, (x_j, _)) in basis.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            num *= x_target - x_j;
+            den *= x_i - x_j;
+        }
+        acc += y_i * num * den.invert();
+    }
+    acc
+}
+
 /// Reconstruct the one-order capability key from any three distinct,
-/// participant-signed and Feldman-verified node shares. Two shares always fail.
+/// participant-signed and salted SHA-256 commitment-verified node shares.
+/// Two shares always fail; when more than `SETTLEMENT_KEY_THRESHOLD` shares are
+/// provided, searches all 3-share subsets so a corrupt share mixed into a larger
+/// quorum cannot DoS reconstruction when at least 3 honest shares match
+/// `manifest.settlement_key_digest`.
 pub fn reconstruct_settlement_capability_key(
     manifest: &EdgeOrderManifest,
     shares: &[CapabilityKeyShare],
@@ -1537,36 +1578,77 @@ pub fn reconstruct_settlement_capability_key(
         return Err(EdgeError::CapabilityKeyThreshold);
     }
     let mut parties = BTreeSet::new();
+    let expected_key_salt = shares[0].key_salt;
+    let mut points = Vec::with_capacity(shares.len());
     for share in shares {
-        if !parties.insert(share.party) {
+        if !parties.insert(share.party) || share.key_salt != expected_key_salt {
             return Err(EdgeError::CapabilityKeyThreshold);
         }
         share.verify(manifest, share.party, now)?;
-    }
-    let mut secret = Scalar::ZERO;
-    for share in shares {
         let x_i = Scalar::from(u64::from(share.party) + 1);
-        let mut numerator = Scalar::ONE;
-        let mut denominator = Scalar::ONE;
-        for other in shares {
-            if other.party == share.party {
-                continue;
-            }
-            let x_j = Scalar::from(u64::from(other.party) + 1);
-            numerator *= -x_j;
-            denominator *= x_i - x_j;
-        }
-        let evaluation =
-            canonical_scalar(share.value).map_err(|_| EdgeError::CapabilityKeyShare)?;
-        secret += evaluation * numerator * denominator.invert();
+        let y_i = canonical_scalar(share.value).map_err(|_| EdgeError::CapabilityKeyShare)?;
+        points.push((x_i, y_i));
     }
+    let n = points.len();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            for k in (j + 1)..n {
+                let basis = [points[i], points[j], points[k]];
+                let secret = interpolate_at(&basis, Scalar::ZERO);
+                let key_bytes = secret.to_bytes();
+                if secret != Scalar::ZERO
+                    && settlement_key_digest(&key_bytes, &expected_key_salt)
+                        == manifest.settlement_key_digest
+                {
+                    return Ok(SettlementCapabilityKey {
+                        key: key_bytes,
+                        salt: expected_key_salt,
+                    });
+                }
+            }
+        }
+    }
+    Err(EdgeError::CapabilityKeyThreshold)
+}
+
+/// Strictly verify at admission/audit time that ALL `MPC_PARTIES` settlement key
+/// shares lie on a single degree-`(SETTLEMENT_KEY_THRESHOLD - 1)` Shamir polynomial
+/// and reconstruct to `manifest.settlement_key_digest`.
+pub fn verify_settlement_key_share_consistency(
+    manifest: &EdgeOrderManifest,
+    all_shares: &[CapabilityKeyShare],
+    now: u64,
+) -> Result<(), EdgeError> {
+    manifest.verify(now)?;
+    if all_shares.len() != MPC_PARTIES {
+        return Err(EdgeError::CapabilityKeyThreshold);
+    }
+    let mut parties = BTreeSet::new();
+    let expected_key_salt = all_shares[0].key_salt;
+    let mut points = Vec::with_capacity(all_shares.len());
+    for share in all_shares {
+        if !parties.insert(share.party) || share.key_salt != expected_key_salt {
+            return Err(EdgeError::CapabilityKeyThreshold);
+        }
+        share.verify(manifest, share.party, now)?;
+        let x_i = Scalar::from(u64::from(share.party) + 1);
+        let y_i = canonical_scalar(share.value).map_err(|_| EdgeError::CapabilityKeyShare)?;
+        points.push((x_i, y_i));
+    }
+    let basis = &points[..SETTLEMENT_KEY_THRESHOLD];
+    for &(x_extra, y_extra) in &points[SETTLEMENT_KEY_THRESHOLD..] {
+        if interpolate_at(basis, x_extra) != y_extra {
+            return Err(EdgeError::CapabilityKeyShare);
+        }
+    }
+    let secret = interpolate_at(basis, Scalar::ZERO);
+    let key_bytes = secret.to_bytes();
     if secret == Scalar::ZERO
-        || (RISTRETTO_BASEPOINT_POINT * secret).compress().to_bytes()
-            != manifest.settlement_key_commitments[0]
+        || settlement_key_digest(&key_bytes, &expected_key_salt) != manifest.settlement_key_digest
     {
         return Err(EdgeError::CapabilityKeyThreshold);
     }
-    Ok(SettlementCapabilityKey(secret.to_bytes()))
+    Ok(())
 }
 
 fn order_values(order: &SecretOrder) -> [Scalar; MATCH_FIELD_COUNT] {
@@ -1597,6 +1679,37 @@ fn random_nonzero_scalar<R: RngCore + CryptoRng>(rng: &mut R) -> Scalar {
             return value;
         }
     }
+}
+
+fn random_nonzero_salt<R: RngCore + CryptoRng>(rng: &mut R) -> [u8; 32] {
+    loop {
+        let mut salt = [0_u8; 32];
+        rng.fill_bytes(&mut salt);
+        if salt != [0_u8; 32] {
+            return salt;
+        }
+    }
+}
+
+fn settlement_key_digest(key: &[u8; 32], key_salt: &[u8; 32]) -> Digest32 {
+    let mut hash = Sha256::new();
+    hash.update(SETTLEMENT_KEY_DIGEST_DOMAIN);
+    hash.update(key);
+    hash.update(key_salt);
+    hash.finalize().into()
+}
+
+fn settlement_key_share_commitment(
+    party: u16,
+    share_value: &[u8; 32],
+    share_salt: &[u8; 32],
+) -> Digest32 {
+    let mut hash = Sha256::new();
+    hash.update(SETTLEMENT_KEY_SHARE_COMMIT_DOMAIN);
+    hash.update(party.to_be_bytes());
+    hash.update(share_value);
+    hash.update(share_salt);
+    hash.finalize().into()
 }
 
 fn vss_key() -> Pedersen {
@@ -1768,7 +1881,7 @@ fn seal_settlement_clear<R: RngCore + CryptoRng>(
         nonce,
         ciphertext: Vec::new(),
     };
-    envelope.ciphertext = encrypt(&key.0, &nonce, &clear, &settlement_envelope_aad(&envelope))?;
+    envelope.ciphertext = encrypt(&key.key, &nonce, &clear, &settlement_envelope_aad(&envelope))?;
     clear.fill(0);
     Ok(envelope)
 }

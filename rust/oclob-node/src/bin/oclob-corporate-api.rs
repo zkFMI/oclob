@@ -100,9 +100,8 @@ fn run() -> Result<(), String> {
         &policy_marker,
         &cluster.deployment_crypto_policy,
     )?;
-    oclob_node::deployment_policy::require_proof_backend(
+    oclob_node::deployment_policy::require_installed_proof_backend(
         &cluster.deployment_crypto_policy,
-        zkfmi_crypto::mode::ProofSecurity::Classical,
     )?;
     let config: CorporateNativeConfig = read(&env_path("OCLOB_NATIVE_RESERVATION_CONFIG")?, true)?;
     config.require_deployment_policy(&cluster)?;

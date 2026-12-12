@@ -42,9 +42,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Err(error) => return Err(error.into()),
         }
     }
-    oclob_node::deployment_policy::require_proof_backend(
+    oclob_node::deployment_policy::require_installed_proof_backend(
         &cluster.deployment_crypto_policy,
-        zkfmi_crypto::mode::ProofSecurity::Classical,
     )?;
     let identity: ClientIdentityConfig = serde_json::from_slice(&std::fs::read(&args[1])?)?;
     identity.validate()?;

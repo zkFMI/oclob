@@ -1,0 +1,549 @@
+//! Post-quantum OCLOB match-settlement proof backed by a SINGLE unified
+//! SHAKE256 VOLE-in-the-head circuit (`zkfmi-voleith`) over salted SHA-512
+//! commitments (`zkfmi-crypto::commitment::HashCommitment`).
+//!
+//! Atomically proves in one zero-knowledge proof bound to `(policy, market_id, match_id)`:
+//!   1. `quantity`, `price`, `initial_reserve`, `remaining_reserve`, `notional` open their
+//!      respective salted SHA-512 commitments under canonical `(market_id, match_id, slot)` contexts.
+//!   2. `notional == quantity * price` with exact 128-bit multiplication and zero upper 64 bits
+//!      (no overflow).
+//!   3. `remaining_reserve == initial_reserve - notional` with zero borrow
+//!      (`initial_reserve >= quantity * price`).
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use zkfmi_crypto::{
+    commitment::{HashCommitment, OPENING_SALT_BYTES},
+    mode::{DeploymentCryptoPolicy, ProofSecurity},
+    pqc_proof::{AmountOpening, CommittedValue, DEFAULT_PQC_PROOF_LEVEL},
+    voleith::{
+        self,
+        circuit::{Circuit, Core, Relation},
+        gadgets::{arith, bytes, sha512::sha512},
+    },
+};
+
+const SETTLEMENT_CTX_DOMAIN: &[u8] = b"OCLOB:PQC-SETTLEMENT:v2";
+const COMMITMENT_DOMAIN: &[u8] = b"ZKFMI:SALTED-COMMITMENT:SHA512:v1";
+const RELATION_DOMAIN: &[u8] = b"OCLOB:PQC-MATCH-SETTLEMENT-RELATION:v2";
+const AMOUNT_BYTES: usize = 8;
+
+pub fn settlement_context(market_id: &[u8; 32], match_id: &[u8; 32], slot: u32) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(SETTLEMENT_CTX_DOMAIN);
+    hash.update(market_id);
+    hash.update(match_id);
+    hash.update(slot.to_be_bytes());
+    hash.finalize().into()
+}
+
+/// Canonical market identifier derived from the market's base and quote assets.
+pub fn canonical_market_id(base_asset: &[u8; 32], quote_asset: &[u8; 32]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"OCLOB:PQC-MARKET-ID:v1");
+    hash.update(base_asset);
+    hash.update(quote_asset);
+    hash.finalize().into()
+}
+
+/// Canonical per-slot match identifier bound to `(round_id, slot, public_output_sha256)`.
+pub fn canonical_match_id(round_id: [u8; 32], slot: usize, public_output_sha256: [u8; 32]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"OCLOB:PQC-MATCH-ID:v1");
+    hash.update(round_id);
+    hash.update((slot as u64).to_be_bytes());
+    hash.update(public_output_sha256);
+    hash.finalize().into()
+}
+
+/// One matched slot's post-quantum settlement proof together with the signed
+/// DeFMI `defmivm.issuePqcNote{Begin,ProofChunk,Commit}` JSON RPC payloads.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PqcSlotSettlement {
+    pub slot: usize,
+    pub operation_id_hex: String,
+    pub statement_digest: [u8; 32],
+    pub proof: PqcMatchSettlementProof,
+    pub begin_params: serde_json::Value,
+    pub chunk_params: Vec<serde_json::Value>,
+    pub commit_params: serde_json::Value,
+}
+
+/// Durable journal record carrying all matched slots' PQC proofs and DeFMI
+/// PQC note settlement transactions for one agreed OCLOB matching round.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PqcRoundSettlementBundle {
+    pub round_id: [u8; 32],
+    pub public_output_sha256: [u8; 32],
+    pub slots: Vec<PqcSlotSettlement>,
+}
+
+impl PqcRoundSettlementBundle {
+    /// Verify that every matched slot carries a valid single-circuit VOLE-in-the-head
+    /// settlement proof bound to `expected_policy`, `market_id`, `(round_id, slot, output)`.
+    pub fn verify_all(
+        &self,
+        expected_policy: &DeploymentCryptoPolicy,
+        market_id: [u8; 32],
+        expected_round_id: [u8; 32],
+        expected_output: [u8; 32],
+        expected_slots: &[usize],
+    ) -> Result<(), String> {
+        if self.round_id != expected_round_id
+            || self.public_output_sha256 != expected_output
+            || self.slots.len() != expected_slots.len()
+            || self.slots.is_empty()
+        {
+            return Err("PQC round settlement bundle differs from agreed matching round".into());
+        }
+        for (entry, expected_slot) in self.slots.iter().zip(expected_slots) {
+            if entry.slot != *expected_slot
+                || entry.operation_id_hex.is_empty()
+                || entry.statement_digest == [0u8; 32]
+            {
+                return Err("PQC slot settlement metadata does not match agreed slot".into());
+            }
+            // Bind DeFMI begin/chunk/commit RPC payloads to the slot's operation_id_hex.
+            let begin_op = entry
+                .begin_params
+                .get("request")
+                .and_then(|r| r.get("statement"))
+                .and_then(|s| s.get("operationId"))
+                .and_then(|v| v.as_str());
+            let commit_op = entry
+                .commit_params
+                .get("operationId")
+                .and_then(|v| v.as_str());
+            if begin_op != Some(entry.operation_id_hex.as_str())
+                || commit_op != Some(entry.operation_id_hex.as_str())
+                || entry.chunk_params.iter().any(|c| {
+                    c.get("operationId").and_then(|v| v.as_str())
+                        != Some(entry.operation_id_hex.as_str())
+                })
+            {
+                return Err(
+                    "PQC slot DeFMI RPC payloads are not bound to slot operation_id_hex".into(),
+                );
+            }
+            let expected_match_id = canonical_match_id(expected_round_id, *expected_slot, expected_output);
+            let binding = MatchSettlementBinding {
+                market_id,
+                match_id: expected_match_id,
+                quantity: HashCommitment(
+                    entry
+                        .proof
+                        .quantity
+                        .commitment
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| "invalid PQC quantity commitment length")?,
+                ),
+                price: HashCommitment(
+                    entry
+                        .proof
+                        .price
+                        .commitment
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| "invalid PQC price commitment length")?,
+                ),
+                initial_reserve: HashCommitment(
+                    entry
+                        .proof
+                        .initial_reserve
+                        .commitment
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| "invalid PQC initial_reserve commitment length")?,
+                ),
+                remaining_reserve: HashCommitment(
+                    entry
+                        .proof
+                        .remaining_reserve
+                        .commitment
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| "invalid PQC remaining_reserve commitment length")?,
+                ),
+                notional: HashCommitment(
+                    entry
+                        .proof
+                        .notional
+                        .commitment
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| "invalid PQC notional commitment length")?,
+                ),
+            };
+            entry.proof.verify(expected_policy, &binding)?;
+        }
+        Ok(())
+    }
+}
+
+/// Canonical verifier binding for an OCLOB post-quantum match settlement proof.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MatchSettlementBinding {
+    pub market_id: [u8; 32],
+    pub match_id: [u8; 32],
+    pub quantity: HashCommitment,
+    pub price: HashCommitment,
+    pub initial_reserve: HashCommitment,
+    pub remaining_reserve: HashCommitment,
+    pub notional: HashCommitment,
+}
+
+/// Single-circuit post-quantum settlement proof for one OCLOB match leg.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PqcMatchSettlementProof {
+    pub policy: DeploymentCryptoPolicy,
+    pub market_id: [u8; 32],
+    pub match_id: [u8; 32],
+    pub quantity: CommittedValue,
+    pub price: CommittedValue,
+    pub initial_reserve: CommittedValue,
+    pub remaining_reserve: CommittedValue,
+    pub notional: CommittedValue,
+    pub proof: Vec<u8>,
+}
+
+struct MatchSettlementWitness {
+    quantity: AmountOpening,
+    price: AmountOpening,
+    initial_reserve: AmountOpening,
+    remaining_reserve: AmountOpening,
+    notional: AmountOpening,
+}
+
+struct OclobMatchSettlementRelation {
+    policy_bytes: Vec<u8>,
+    market_id: [u8; 32],
+    match_id: [u8; 32],
+    quantity: CommittedValue,
+    price: CommittedValue,
+    initial_reserve: CommittedValue,
+    remaining_reserve: CommittedValue,
+    notional: CommittedValue,
+}
+
+fn assert_salted_u64_commitment<C: Core>(
+    circuit: &mut Circuit<C>,
+    policy_bytes: &[u8],
+    committed: &CommittedValue,
+    value_be: &[bytes::Byte<C::Wire>],
+    salt: &[bytes::Byte<C::Wire>],
+) {
+    let mut preimage = Vec::with_capacity(
+        COMMITMENT_DOMAIN.len() + policy_bytes.len() + 32 + 8 + AMOUNT_BYTES + OPENING_SALT_BYTES,
+    );
+    preimage.extend(bytes::constant(COMMITMENT_DOMAIN));
+    preimage.extend(bytes::constant(policy_bytes));
+    preimage.extend(bytes::constant(&committed.object_context));
+    preimage.extend(bytes::constant(&(AMOUNT_BYTES as u64).to_be_bytes()));
+    preimage.extend_from_slice(value_be);
+    preimage.extend_from_slice(salt);
+    let digest = sha512(circuit, &preimage);
+    bytes::assert_equal(circuit, &digest, &bytes::constant(&committed.commitment));
+}
+
+impl Relation for OclobMatchSettlementRelation {
+    type Witness = MatchSettlementWitness;
+
+    fn statement(&self) -> Vec<u8> {
+        let mut out = RELATION_DOMAIN.to_vec();
+        out.extend_from_slice(&(self.policy_bytes.len() as u64).to_be_bytes());
+        out.extend_from_slice(&self.policy_bytes);
+        out.extend_from_slice(&self.market_id);
+        out.extend_from_slice(&self.match_id);
+        for item in [
+            &self.quantity,
+            &self.price,
+            &self.initial_reserve,
+            &self.remaining_reserve,
+            &self.notional,
+        ] {
+            out.extend_from_slice(&item.object_context);
+            out.extend_from_slice(&item.commitment);
+        }
+        out
+    }
+
+    fn synthesize<C: Core>(&self, circuit: &mut Circuit<C>, witness: Option<&Self::Witness>) {
+        let qty_be = witness.map(|w| w.quantity.value().to_be_bytes());
+        let qty_bytes = bytes::secret(circuit, AMOUNT_BYTES, qty_be.as_ref().map(AsRef::as_ref));
+        let qty_salt = bytes::secret(
+            circuit,
+            OPENING_SALT_BYTES,
+            witness.map(|w| w.quantity.opening().secret_bytes().as_slice()),
+        );
+        let price_be = witness.map(|w| w.price.value().to_be_bytes());
+        let price_bytes =
+            bytes::secret(circuit, AMOUNT_BYTES, price_be.as_ref().map(AsRef::as_ref));
+        let price_salt = bytes::secret(
+            circuit,
+            OPENING_SALT_BYTES,
+            witness.map(|w| w.price.opening().secret_bytes().as_slice()),
+        );
+        let init_be = witness.map(|w| w.initial_reserve.value().to_be_bytes());
+        let init_bytes = bytes::secret(circuit, AMOUNT_BYTES, init_be.as_ref().map(AsRef::as_ref));
+        let init_salt = bytes::secret(
+            circuit,
+            OPENING_SALT_BYTES,
+            witness.map(|w| w.initial_reserve.opening().secret_bytes().as_slice()),
+        );
+        let rem_salt = bytes::secret(
+            circuit,
+            OPENING_SALT_BYTES,
+            witness.map(|w| w.remaining_reserve.opening().secret_bytes().as_slice()),
+        );
+        let notional_salt = bytes::secret(
+            circuit,
+            OPENING_SALT_BYTES,
+            witness.map(|w| w.notional.opening().secret_bytes().as_slice()),
+        );
+
+        // 1. Exact 128-bit product: notional = quantity * price, with zero upper 64 bits.
+        let qty_bits = arith::from_be_bytes(&qty_bytes);
+        let price_bits = arith::from_be_bytes(&price_bytes);
+        let prod_bits = arith::mul(circuit, &qty_bits, &price_bits);
+        for high_bit in &prod_bits[64..] {
+            circuit.assert_zero(*high_bit);
+        }
+        let notional_bits = &prod_bits[..64];
+        let notional_bytes = arith::to_be_bytes(notional_bits);
+
+        // 2. Exact 64-bit reserve subtraction: remaining = initial_reserve - notional, borrow = 0.
+        let init_bits = arith::from_be_bytes(&init_bytes);
+        let (rem_bits, borrow) = arith::sub(circuit, &init_bits, notional_bits);
+        circuit.assert_zero(borrow);
+        let rem_bytes = arith::to_be_bytes(&rem_bits);
+
+        // 3. All five SHA-512 commitments open consistently inside the same circuit.
+        assert_salted_u64_commitment(circuit, &self.policy_bytes, &self.quantity, &qty_bytes, &qty_salt);
+        assert_salted_u64_commitment(circuit, &self.policy_bytes, &self.price, &price_bytes, &price_salt);
+        assert_salted_u64_commitment(
+            circuit,
+            &self.policy_bytes,
+            &self.initial_reserve,
+            &init_bytes,
+            &init_salt,
+        );
+        assert_salted_u64_commitment(
+            circuit,
+            &self.policy_bytes,
+            &self.remaining_reserve,
+            &rem_bytes,
+            &rem_salt,
+        );
+        assert_salted_u64_commitment(
+            circuit,
+            &self.policy_bytes,
+            &self.notional,
+            &notional_bytes,
+            &notional_salt,
+        );
+    }
+}
+
+impl PqcMatchSettlementProof {
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove(
+        policy: DeploymentCryptoPolicy,
+        market_id: [u8; 32],
+        match_id: [u8; 32],
+        quantity: AmountOpening,
+        price: AmountOpening,
+        initial_reserve: AmountOpening,
+        remaining_reserve: AmountOpening,
+        notional: AmountOpening,
+    ) -> Result<Self, String> {
+        if market_id == [0u8; 32] || match_id == [0u8; 32] {
+            return Err("OCLOB PQC settlement requires non-zero market_id and match_id".to_owned());
+        }
+        policy
+            .require_proof_security(ProofSecurity::PostQuantum)
+            .map_err(|_| "OCLOB PQC settlement requires PqcMode::On".to_owned())?;
+        let expected_notional = quantity
+            .value()
+            .checked_mul(price.value())
+            .ok_or_else(|| "OCLOB PQC settlement quantity * price overflow".to_owned())?;
+        let expected_remaining = initial_reserve
+            .value()
+            .checked_sub(expected_notional)
+            .ok_or_else(|| "OCLOB PQC settlement reserve insufficient for notional".to_owned())?;
+        if notional.value() != expected_notional
+            || remaining_reserve.value() != expected_remaining
+        {
+            return Err("OCLOB PQC settlement witness arithmetic mismatch".to_owned());
+        }
+        let policy_bytes = policy.encode().map_err(|e| e.to_string())?;
+        let commit_slot = |slot: u32, opening: &AmountOpening| -> Result<CommittedValue, String> {
+            let ctx = settlement_context(&market_id, &match_id, slot);
+            let comm = opening.commit(&policy, &ctx).map_err(|e| e.to_string())?;
+            Ok(CommittedValue::new(ctx, comm))
+        };
+        let qty_val = commit_slot(0, &quantity)?;
+        let price_val = commit_slot(1, &price)?;
+        let init_val = commit_slot(2, &initial_reserve)?;
+        let rem_val = commit_slot(3, &remaining_reserve)?;
+        let notional_val = commit_slot(4, &notional)?;
+
+        let relation = OclobMatchSettlementRelation {
+            policy_bytes,
+            market_id,
+            match_id,
+            quantity: qty_val.clone(),
+            price: price_val.clone(),
+            initial_reserve: init_val.clone(),
+            remaining_reserve: rem_val.clone(),
+            notional: notional_val.clone(),
+        };
+        let witness = MatchSettlementWitness {
+            quantity,
+            price,
+            initial_reserve,
+            remaining_reserve,
+            notional,
+        };
+        let proof = voleith::prove(DEFAULT_PQC_PROOF_LEVEL, &relation, &witness)
+            .map_err(|e| format!("failed to prove OCLOB PQC settlement: {e}"))?;
+        Ok(Self {
+            policy,
+            market_id,
+            match_id,
+            quantity: qty_val,
+            price: price_val,
+            initial_reserve: init_val,
+            remaining_reserve: rem_val,
+            notional: notional_val,
+            proof,
+        })
+    }
+
+    pub fn verify(
+        &self,
+        expected_policy: &DeploymentCryptoPolicy,
+        binding: &MatchSettlementBinding,
+    ) -> Result<(), String> {
+        if binding.market_id == [0u8; 32]
+            || binding.match_id == [0u8; 32]
+            || self.market_id != binding.market_id
+            || self.match_id != binding.match_id
+        {
+            return Err("OCLOB PQC settlement market_id or match_id mismatch".to_owned());
+        }
+        expected_policy
+            .require_proof_security(ProofSecurity::PostQuantum)
+            .map_err(|_| "OCLOB PQC settlement requires PqcMode::On".to_owned())?;
+        expected_policy
+            .require_same(&self.policy)
+            .map_err(|_| "OCLOB PQC settlement policy mismatch".to_owned())?;
+        let check_ctx = |val: &CommittedValue, slot: u32| -> bool {
+            val.object_context == settlement_context(&binding.market_id, &binding.match_id, slot)
+                && val.commitment.len() == 64
+        };
+        if !check_ctx(&self.quantity, 0)
+            || !check_ctx(&self.price, 1)
+            || !check_ctx(&self.initial_reserve, 2)
+            || !check_ctx(&self.remaining_reserve, 3)
+            || !check_ctx(&self.notional, 4)
+            || self.quantity.commitment != binding.quantity.0.to_vec()
+            || self.price.commitment != binding.price.0.to_vec()
+            || self.initial_reserve.commitment != binding.initial_reserve.0.to_vec()
+            || self.remaining_reserve.commitment != binding.remaining_reserve.0.to_vec()
+            || self.notional.commitment != binding.notional.0.to_vec()
+        {
+            return Err("OCLOB PQC settlement context or canonical commitment mismatch".to_owned());
+        }
+        let policy_bytes = self.policy.encode().map_err(|e| e.to_string())?;
+        let relation = OclobMatchSettlementRelation {
+            policy_bytes,
+            market_id: self.market_id,
+            match_id: self.match_id,
+            quantity: self.quantity.clone(),
+            price: self.price.clone(),
+            initial_reserve: self.initial_reserve.clone(),
+            remaining_reserve: self.remaining_reserve.clone(),
+            notional: self.notional.clone(),
+        };
+        voleith::verify(DEFAULT_PQC_PROOF_LEVEL, &relation, &self.proof)
+            .map_err(|_| "invalid OCLOB PQC match settlement proof".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zkfmi_crypto::{mode::PqcMode, suite::Version};
+
+    #[test]
+    fn oclob_single_circuit_pqc_settlement_binds_product_reserve_and_match_ids() {
+        let policy = DeploymentCryptoPolicy {
+            version: Version::V1,
+            deployment_id: "oclob-pqc-on-e2e".to_owned(),
+            mode: PqcMode::On,
+        };
+        let market_id = [0x11; 32];
+        let match_id = [0x22; 32];
+        // qty = 50, price = 102 => notional = 5_100; initial_reserve = 20_000 => remaining = 14_900.
+        let proof = PqcMatchSettlementProof::prove(
+            policy.clone(),
+            market_id,
+            match_id,
+            AmountOpening::generate(50).unwrap(),
+            AmountOpening::generate(102).unwrap(),
+            AmountOpening::generate(20_000).unwrap(),
+            AmountOpening::generate(14_900).unwrap(),
+            AmountOpening::generate(5_100).unwrap(),
+        )
+        .unwrap();
+        let binding = MatchSettlementBinding {
+            market_id,
+            match_id,
+            quantity: HashCommitment(proof.quantity.commitment.clone().try_into().unwrap()),
+            price: HashCommitment(proof.price.commitment.clone().try_into().unwrap()),
+            initial_reserve: HashCommitment(
+                proof.initial_reserve.commitment.clone().try_into().unwrap(),
+            ),
+            remaining_reserve: HashCommitment(
+                proof
+                    .remaining_reserve
+                    .commitment
+                    .clone()
+                    .try_into()
+                    .unwrap(),
+            ),
+            notional: HashCommitment(proof.notional.commitment.clone().try_into().unwrap()),
+        };
+        proof.verify(&policy, &binding).unwrap();
+
+        // Cross-match replay must fail.
+        let mut wrong_match = binding;
+        wrong_match.match_id = [0x99; 32];
+        assert!(proof.verify(&policy, &wrong_match).is_err());
+
+        // Cross-deployment replay must fail.
+        let wrong_policy = DeploymentCryptoPolicy {
+            version: Version::V1,
+            deployment_id: "other-oclob-deployment".to_owned(),
+            mode: PqcMode::On,
+        };
+        assert!(proof.verify(&wrong_policy, &binding).is_err());
+
+        // Arithmetic violation (wrong product) must fail at prove time.
+        assert!(PqcMatchSettlementProof::prove(
+            policy,
+            market_id,
+            match_id,
+            AmountOpening::generate(50).unwrap(),
+            AmountOpening::generate(102).unwrap(),
+            AmountOpening::generate(20_000).unwrap(),
+            AmountOpening::generate(15_000).unwrap(),
+            AmountOpening::generate(5_000).unwrap(),
+        )
+        .is_err());
+    }
+}

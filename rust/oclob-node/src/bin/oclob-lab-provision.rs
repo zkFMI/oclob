@@ -34,7 +34,7 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use zkfmi_crypto::mode::{DeploymentCryptoPolicy, PqcMode, ProofSecurity};
+use zkfmi_crypto::mode::{DeploymentCryptoPolicy, PqcMode};
 use zkfmi_crypto::suite::Version;
 use zkfmi_zk::pedersen::Pedersen;
 use zkpi::handles::Identity;
@@ -97,7 +97,7 @@ fn provision(root: &Path, policy: &DeploymentCryptoPolicy) -> Result<(), String>
         policy,
         &[],
     )?;
-    oclob_node::deployment_policy::require_proof_backend(policy, ProofSecurity::Classical)?;
+    oclob_node::deployment_policy::require_installed_proof_backend(policy)?;
     let public_dir = create_private_dir(root.join("public"))?;
     let maker_dir = create_private_dir(root.join("maker"))?;
     let taker_dir = create_private_dir(root.join("taker"))?;

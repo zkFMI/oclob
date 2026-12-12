@@ -40,9 +40,8 @@ fn run() -> Result<(), String> {
         &policy_marker,
         &cluster.deployment_crypto_policy,
     )?;
-    oclob_node::deployment_policy::require_proof_backend(
+    oclob_node::deployment_policy::require_installed_proof_backend(
         &cluster.deployment_crypto_policy,
-        zkfmi_crypto::mode::ProofSecurity::Classical,
     )?;
     let identity: ClientIdentityConfig = read(Path::new("/identity/client.json"), true)?;
     identity.validate().map_err(|e| e.to_string())?;

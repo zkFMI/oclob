@@ -37,37 +37,7 @@ fn provision(path: &Path, mode: Option<&str>) -> Output {
     command.output().unwrap()
 }
 
-#[test]
-fn on_and_missing_policy_fail_without_creating_a_cluster() {
-    let temp = Temp::new();
-    let output = temp.0.join("cluster");
-    let missing = provision(&output, None);
-    assert!(!missing.status.success());
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("usage: oclob-lab-provision"));
-    assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 0);
-
-    let on = provision(&output, Some("on"));
-    assert!(!on.status.success());
-    assert!(String::from_utf8_lossy(&on.stderr).contains(
-        "deployment requires a post-quantum proof backend; the selected OCLOB proof backend is not eligible"
-    ));
-    assert!(!output.exists());
-    assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 0);
-}
-
-#[test]
-fn off_provisioning_binds_every_generated_configuration_to_one_policy() {
-    let temp = Temp::new();
-    let output = temp.0.join("cluster");
-    let result = provision(&output, Some("off"));
-    // Never put the generated native wallet configuration or key material in
-    // assertion output, including when a future implementation changes stdout.
-    assert!(result.status.success(), "Off lab provisioning failed");
-    let expected = DeploymentCryptoPolicy {
-        version: Version::V1,
-        deployment_id: "oclob-cli-check".into(),
-        mode: PqcMode::Off,
-    };
+fn assert_bound_to_policy(output: &Path, expected: &DeploymentCryptoPolicy) {
     let marker = output.join(oclob_node::deployment_policy::STATE_POLICY_FILE);
     let original_marker = fs::read(&marker).unwrap();
     assert!(original_marker == expected.encode().unwrap());
@@ -92,9 +62,61 @@ fn off_provisioning_binds_every_generated_configuration_to_one_policy() {
                 .clone(),
         )
         .unwrap();
-        assert!(policy == expected, "generated policy mismatch");
+        assert!(policy == *expected, "generated policy mismatch");
     }
+}
 
+#[test]
+fn missing_policy_fails_without_creating_a_cluster() {
+    let temp = Temp::new();
+    let output = temp.0.join("cluster");
+    let missing = provision(&output, None);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("usage: oclob-lab-provision"));
+    assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 0);
+}
+
+#[test]
+fn on_provisioning_binds_every_generated_configuration_to_pqc_on_policy() {
+    let temp = Temp::new();
+    let output = temp.0.join("cluster");
+    let result = provision(&output, Some("on"));
+    assert!(
+        result.status.success(),
+        "PQC-on lab provisioning failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let expected = DeploymentCryptoPolicy {
+        version: Version::V1,
+        deployment_id: "oclob-cli-check".into(),
+        mode: PqcMode::On,
+    };
+    assert_bound_to_policy(&output, &expected);
+
+    let marker = output.join(oclob_node::deployment_policy::STATE_POLICY_FILE);
+    let original_marker = fs::read(&marker).unwrap();
+    let downgrade = provision(&output, Some("off"));
+    assert!(!downgrade.status.success());
+    assert!(fs::read(&marker).unwrap() == original_marker);
+}
+
+#[test]
+fn off_provisioning_binds_every_generated_configuration_to_one_policy() {
+    let temp = Temp::new();
+    let output = temp.0.join("cluster");
+    let result = provision(&output, Some("off"));
+    // Never put the generated native wallet configuration or key material in
+    // assertion output, including when a future implementation changes stdout.
+    assert!(result.status.success(), "Off lab provisioning failed");
+    let expected = DeploymentCryptoPolicy {
+        version: Version::V1,
+        deployment_id: "oclob-cli-check".into(),
+        mode: PqcMode::Off,
+    };
+    assert_bound_to_policy(&output, &expected);
+
+    let marker = output.join(oclob_node::deployment_policy::STATE_POLICY_FILE);
+    let original_marker = fs::read(&marker).unwrap();
     let repeated = provision(&output, Some("off"));
     assert!(!repeated.status.success());
     assert!(fs::read(marker).unwrap() == original_marker);

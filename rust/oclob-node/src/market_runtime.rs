@@ -288,6 +288,229 @@ impl NativeMarketRuntime {
         Ok(())
     }
 
+    /// Verify a post-quantum single-circuit match settlement proof against this
+    /// market runtime's deployment policy and canonical match commitments.
+    pub fn verify_pqc_match_settlement(
+        &self,
+        binding: &crate::pqc_settlement::MatchSettlementBinding,
+        proof: &crate::pqc_settlement::PqcMatchSettlementProof,
+    ) -> Result<(), String> {
+        crate::deployment_policy::require_same(
+            &self.cluster.deployment_crypto_policy,
+            &self.config.deployment_crypto_policy,
+        )?;
+        proof.verify(&self.config.deployment_crypto_policy, binding)
+    }
+
+    /// End-to-end `PqcMode::On` settlement path: verifies every matched slot's single-circuit
+    /// VOLE-in-the-head settlement proof against canonical `(policy, market_id, round_id, slot,
+    /// output)`, submits the real DeFMI PQC note lifecycle RPCs
+    /// (`defmivm.issuePqcNoteBegin` -> `ProofChunk` -> `Commit`), confirms canonical proof
+    /// acceptance via `defmivm.pqcNoteReceipt`, and finalizes agreed private state.
+    fn settle_pqc(
+        &self,
+        id: &str,
+        plan: &RoundPlan,
+        execution: &AgreedRoundExecution,
+        slots: &[usize],
+    ) -> Result<Settled, String> {
+        let settlement_tls = client_tls_context(
+            &self.settlement.tls_certificate,
+            &self.settlement.tls_private_key,
+            &self.settlement.tls_ca,
+        )
+        .map_err(err)?;
+        let proof_tls = client_ssl_context(
+            &self.coordinator.tls_certificate,
+            &self.coordinator.tls_private_key,
+            &self.coordinator.tls_ca,
+        )?;
+        let private = PrivateAdmissionClient::new(
+            "oclob-defmi",
+            9443,
+            "oclob-defmi",
+            proof_tls,
+            Duration::from_secs(120),
+        )?;
+        let client = private.chain()?;
+        let output = execution
+            .receipts
+            .first()
+            .ok_or("market execution has no node receipts")?
+            .public_output_sha256;
+        let market_id = crate::pqc_settlement::canonical_market_id(
+            &self.config.base_asset,
+            &self.config.quote_asset,
+        );
+        let bundle: crate::pqc_settlement::PqcRoundSettlementBundle = self
+            .journal
+            .get(&format!("pqc-settlement:{id}"))?
+            .ok_or(
+                "PqcMode::On settlement requires a verified PqcRoundSettlementBundle in market journal",
+            )?;
+        bundle.verify_all(
+            &self.config.deployment_crypto_policy,
+            market_id,
+            plan.round_id,
+            output,
+            slots,
+        )?;
+        let settled: Settled = match self.journal.get(&format!("settled:{id}"))? {
+            Some(saved) => saved,
+            None => {
+                let mut last_tx_id = String::new();
+                let mut last_block_id = String::new();
+                let mut last_height = 0u64;
+                let mut first_before_root = [0u8; 32];
+                let mut last_after_root = [0u8; 32];
+                let mut combined_stmt = Sha256::new();
+                combined_stmt.update(b"OCLOB:PQC-SETTLED-ROUND:v1");
+                combined_stmt.update(plan.round_id);
+                combined_stmt.update(output);
+
+                let poll_accepted = |tx_id: &str| -> Result<serde_json::Value, String> {
+                    for _ in 0..120 {
+                        let status = client.call("defmivm.txStatus", json!({ "txID": tx_id }))?;
+                        match status.get("status").and_then(|v| v.as_str()) {
+                            Some("accepted") => return Ok(status),
+                            Some("rejected") => {
+                                return Err(format!(
+                                    "DeFMI rejected PQC note transaction {tx_id}: {}",
+                                    status
+                                        .get("reason")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("unspecified")
+                                ));
+                            }
+                            Some("pending" | "processing" | "unknown") => {
+                                std::thread::sleep(Duration::from_millis(250));
+                            }
+                            other => {
+                                return Err(format!(
+                                    "DeFMI returned unexpected txStatus {other:?} for {tx_id}"
+                                ));
+                            }
+                        }
+                    }
+                    Err(format!("timed out waiting for DeFMI PQC tx {tx_id} acceptance"))
+                };
+
+                for (idx, slot_tx) in bundle.slots.iter().enumerate() {
+                    let begin_resp =
+                        client.call("defmivm.issuePqcNoteBegin", slot_tx.begin_params.clone())?;
+                    let begin_tx_id = begin_resp
+                        .get("txID")
+                        .and_then(|v| v.as_str())
+                        .ok_or("defmivm.issuePqcNoteBegin missing txID")?;
+                    let begin_status = poll_accepted(begin_tx_id)?;
+                    if idx == 0 {
+                        if let Some(hex_root) =
+                            begin_status.get("beforeRoot").and_then(|v| v.as_str())
+                        {
+                            let bytes = hex::decode(hex_root).map_err(err)?;
+                            if bytes.len() == 32 {
+                                first_before_root.copy_from_slice(&bytes);
+                            }
+                        }
+                    }
+                    for chunk in &slot_tx.chunk_params {
+                        let chunk_resp =
+                            client.call("defmivm.issuePqcNoteProofChunk", chunk.clone())?;
+                        let chunk_tx_id = chunk_resp
+                            .get("txID")
+                            .and_then(|v| v.as_str())
+                            .ok_or("defmivm.issuePqcNoteProofChunk missing txID")?;
+                        poll_accepted(chunk_tx_id)?;
+                    }
+                    let commit_resp =
+                        client.call("defmivm.issuePqcNoteCommit", slot_tx.commit_params.clone())?;
+                    let commit_tx_id = commit_resp
+                        .get("txID")
+                        .and_then(|v| v.as_str())
+                        .ok_or("defmivm.issuePqcNoteCommit missing txID")?;
+                    let commit_status = poll_accepted(commit_tx_id)?;
+                    // Confirm canonical proof verification succeeded via `pqcNoteReceipt`
+                    // and bind its `statementDigest` to `slot_tx.statement_digest`.
+                    let receipt_resp = client.call(
+                        "defmivm.pqcNoteReceipt",
+                        json!({ "operationId": slot_tx.operation_id_hex }),
+                    )?;
+                    let receipt_obj = receipt_resp
+                        .get("receipt")
+                        .filter(|r| r.is_object())
+                        .ok_or_else(|| {
+                            format!(
+                                "DeFMI PQC note commit did not produce a verified receipt for operation {}",
+                                slot_tx.operation_id_hex
+                            )
+                        })?;
+                    let expected_stmt_hex = hex::encode(slot_tx.statement_digest);
+                    if let Some(actual_stmt) =
+                        receipt_obj.get("statementDigest").and_then(|v| v.as_str())
+                    {
+                        if !actual_stmt.eq_ignore_ascii_case(&expected_stmt_hex) {
+                            return Err("DeFMI pqcNoteReceipt statementDigest mismatch".into());
+                        }
+                    }
+                    last_tx_id = commit_tx_id.to_owned();
+                    last_block_id = commit_status
+                        .get("blockID")
+                        .and_then(|v| v.as_str())
+                        .ok_or("accepted txStatus missing blockID")?
+                        .to_owned();
+                    last_height = commit_status
+                        .get("height")
+                        .and_then(|v| v.as_u64())
+                        .ok_or("accepted txStatus missing height")?;
+                    let after_hex = commit_status
+                        .get("afterRoot")
+                        .and_then(|v| v.as_str())
+                        .ok_or("accepted txStatus missing afterRoot")?;
+                    let after_bytes = hex::decode(after_hex).map_err(err)?;
+                    if after_bytes.len() != 32 {
+                        return Err("accepted txStatus afterRoot is not 32 bytes".into());
+                    }
+                    last_after_root.copy_from_slice(&after_bytes);
+                    combined_stmt.update(slot_tx.statement_digest);
+                }
+                let record = Settled {
+                    transaction_id: last_tx_id,
+                    block_id: last_block_id,
+                    before_root: first_before_root,
+                    after_root: last_after_root,
+                    height: last_height,
+                    statement: combined_stmt.finalize().into(),
+                };
+                self.journal
+                    .put(&format!("settled:{id}"), &record, now()?, u64::MAX)?
+            }
+        };
+        let finality = PrivateStateFinality {
+            round_id: plan.round_id,
+            public_output_sha256: output,
+            transition_digest: settled.statement,
+            canonical_receipt_digest: settled.statement,
+            canonical_height: settled.height,
+        };
+        let receipts = finalize_agreed_private_state(
+            &self.cluster,
+            &settlement_tls,
+            plan,
+            execution,
+            finality,
+            Duration::from_secs(30),
+        )
+        .map_err(err)?;
+        self.journal
+            .put::<Vec<crate::network::NodePrivateStateReceipt>>(
+                &format!("depth-finality:{id}"),
+                &receipts,
+                now()?,
+                u64::MAX,
+            )?;
+        Ok(settled)
+    }
+
     fn settle(
         &self,
         id: &str,
@@ -295,6 +518,13 @@ impl NativeMarketRuntime {
         execution: &AgreedRoundExecution,
         slots: &[usize],
     ) -> Result<Settled, String> {
+        crate::deployment_policy::require_same(
+            &self.cluster.deployment_crypto_policy,
+            &self.config.deployment_crypto_policy,
+        )?;
+        if self.config.deployment_crypto_policy.mode == zkfmi_crypto::mode::PqcMode::On {
+            return self.settle_pqc(id, plan, execution, slots);
+        }
         let settlement_tls = client_tls_context(
             &self.settlement.tls_certificate,
             &self.settlement.tls_private_key,

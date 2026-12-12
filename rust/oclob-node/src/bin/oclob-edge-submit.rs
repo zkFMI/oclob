@@ -77,9 +77,8 @@ fn run() -> Result<(), String> {
         parse_args()?;
     let cluster: ClusterPublicConfig = read_json(&cluster_path)?;
     cluster.validate().map_err(|error| error.to_string())?;
-    oclob_node::deployment_policy::require_proof_backend(
+    oclob_node::deployment_policy::require_installed_proof_backend(
         &cluster.deployment_crypto_policy,
-        zkfmi_crypto::mode::ProofSecurity::Classical,
     )?;
     let identity: ClientIdentityConfig = read_json(&identity_path)?;
     identity.validate().map_err(|error| error.to_string())?;
@@ -232,9 +231,8 @@ fn run_native(
     let journal_path = PathBuf::from(journal_path);
     config.require_deployment_policy(cluster)?;
     NativeCorporateJournal::preflight_open(&journal_path, config, cluster)?;
-    oclob_node::deployment_policy::require_proof_backend(
+    oclob_node::deployment_policy::require_installed_proof_backend(
         &config.deployment_crypto_policy,
-        zkfmi_crypto::mode::ProofSecurity::Classical,
     )?;
     let secret = load_secret_32(PathBuf::from(journal_key)).map_err(|e| e.to_string())?;
     let journal = NativeCorporateJournal::open(journal_path, &secret, config, cluster)?;
