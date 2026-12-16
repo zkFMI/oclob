@@ -1,4 +1,3 @@
-
 use super::*;
 use oclob_core::Side;
 use zkpi::handles::Identity;

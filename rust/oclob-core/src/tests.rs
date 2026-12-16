@@ -1,4 +1,3 @@
-
 use super::*;
 
 fn order(side: Side, price: u64, quantity: u64, tif: TimeInForce, nonce: u8) -> SecretOrder {

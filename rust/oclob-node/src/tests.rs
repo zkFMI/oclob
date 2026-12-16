@@ -1,4 +1,3 @@
-
 use super::*;
 use curve25519_dalek::scalar::Scalar;
 use oclob_core::application_crypto::SigningKey;

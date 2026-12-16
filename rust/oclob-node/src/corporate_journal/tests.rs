@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::network::ClusterNodePublic;
 use curve25519_dalek::scalar::Scalar;
