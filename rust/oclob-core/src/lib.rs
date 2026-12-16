@@ -31,7 +31,6 @@ mod order;
 #[cfg(test)]
 mod tests;
 
-#[allow(unused_imports)]
 use book::RestingOrder;
 pub use book::{
     validate_public_levels, BookTransition, CancellationTransition, ExpiryTransition,
@@ -39,8 +38,6 @@ pub use book::{
     PrivateMatchInput, PrivateRestingInput, PublicBookSnapshot, PublicFill, PublicLevel,
     SecretCancellation, MAX_MATCH_SLOTS,
 };
-#[allow(unused_imports)]
-use order::authority_body;
 pub use order::{
     authorize_order, MarketRules, OrderAuthority, OrderCommitment, OrderControls, OrderError,
     SecretOrder, Side, TimeInForce,

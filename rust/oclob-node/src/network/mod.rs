@@ -532,10 +532,10 @@ pub use client::{
     ClientIdentityConfig, ClusterNodePublic, ClusterPublicConfig, NodeEndpoint, NodeRpcClient,
 };
 pub(crate) use dispatch::load_owner_private_key;
-#[allow(unused_imports)]
-use dispatch::*;
+#[cfg(test)]
+use dispatch::unix_seconds;
+use dispatch::{decode_record, encode_record, serve_connection};
 pub use dispatch::{load_application_signing_seed, load_hybrid_kem_seed, load_secret_32};
-#[allow(unused_imports)]
 use server::NodeRuntime;
 pub use server::{
     certificate_fingerprint, client_tls_context, server_tls_context, ClientTlsConfig, NodeRpcServer,

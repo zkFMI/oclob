@@ -68,24 +68,27 @@ mod crypto;
 mod tests;
 mod types;
 
+use bundle::verify_admission_binding;
 pub use bundle::EdgeOrderBundle;
-#[allow(unused_imports)]
-use bundle::*;
-#[allow(unused_imports)]
-use capability::*;
 pub use capability::{
     CapabilityKeyShare, ClaimAuthorizationEndpoint, SealedCapabilityKeyShare,
     SealedReservationAuthority, SealedSettlementCapability, SettlementCapabilityKey,
     VerifiedReservationAuthority, VerifiedSettlementCapability,
 };
-#[allow(unused_imports)]
-use crypto::*;
+use capability::{ReservationAuthorityClear, SettlementCapabilityClear};
+use crypto::{
+    canonical_scalar, capability_key_share_envelope_aad, decode_capability_key_share_clear,
+    decode_fixed_clear, decode_settlement_clear, decrypt, derive_capability_key_share_envelope_key,
+    derive_envelope_key, encrypt, envelope_aad, evaluate, manifest_signature_body, order_values,
+    preauthorized_settlement_commitment, random_nonzero_salt, random_nonzero_scalar,
+    scalar_le_bytes_to_decimal, seal_capability_key_share, seal_settlement_clear, seal_share,
+    settlement_capability_signature_body, settlement_envelope_aad, settlement_key_digest,
+    settlement_key_share_commitment, verify_constant_terms, vss_key,
+};
 pub use crypto::{
     reconstruct_settlement_capability_key, settlement_capability_commitment,
     verify_settlement_key_share_consistency,
 };
-#[allow(unused_imports)]
-use types::*;
 pub use types::{
     EdgeOrderManifest, NodeDecryptionKey, NodeEncryptionKey, PartyOrderShare, SealedPartyShare,
 };

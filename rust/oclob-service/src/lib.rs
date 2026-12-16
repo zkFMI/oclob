@@ -216,8 +216,6 @@ mod queue;
 #[cfg(test)]
 mod tests;
 pub use queue::DurableOclobQueue;
-#[allow(unused_imports)]
-use queue::QueuedSubmissionEnvelope;
 
 struct StagedSubmission<P = TransitionProof, V = VerifiedTransitionProof> {
     settlement_order: SecretOrder,
