@@ -1,127 +1,10 @@
-//! Application-note settlement, with no reconstructed order or account ledger.
-//! The node listener supplies locally authenticated execution bindings; a
-//! coordinator cannot provide those bindings through the signing request.
-
-use crate::collaborative::{collaborative_job_id, CollaborativeFillProof, SIGNING_QUORUM};
-use curve25519_dalek::scalar::Scalar;
-use ed25519_dalek::VerifyingKey;
-use oclob_edge::{EdgeOrderManifest, VerifiedReservationAuthority};
-use qomm_defmi::application_reservation::ApplicationReserveScope;
-use qomm_defmi::application_settlement::{
-    application_fill_group, point, ApplicationFillBatchBinding, ApplicationNoteFill,
-    ApplicationOpening, ApplicationSpendHead,
-};
-use qomm_defmi::avalanche::CanonicalApplicationReservation;
-use qomm_transport::frost_coordinator::distributed_hybrid_sign;
-use qomm_transport::proof_client::ProofPartyRpc;
-use qomm_transport::proof_codec::encode_dvp_proofs;
-use qomm_transport::proof_party::{
-    ApplicationStatementAuthorization, ApplicationStatementVerifier, CompletedApplicationProof,
-};
-use qomm_zk::pedersen::Pedersen;
-use serde::{Deserialize, Serialize};
-use serde_json::json;
-use sha2::{Digest, Sha256};
-use zkpi_defmi_sdk::admission::ReservationAdmission;
-use zkpi_defmi_sdk::application::oclob_manifest_v1;
-use zkpi_defmi_sdk::reservation::{ReservationPermit, ReservationRole};
-
-/// Only authenticated commitment terms, copied by the local executor from
-/// the same admitted manifest that supplied the MPC input. No ledger lookup
-/// identifiers, raw order, private scalar or original note opening is here.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExecutedReservationBinding {
-    pub order_commitment: [u8; 32],
-    pub source_order_commitment: [u8; 32],
-    pub admission_digest: [u8; 32],
-    pub participant_handle: [u8; 32],
-    pub amount_commitment: [u8; 32],
-    pub side_commitment: [u8; 32],
-    pub valid_until: u64,
-}
-
-impl ExecutedReservationBinding {
-    pub fn from_manifest(manifest: &EdgeOrderManifest) -> Option<Self> {
-        manifest.uses_pretrade_reservation().then(|| Self {
-            order_commitment: manifest.commitment.0,
-            source_order_commitment: manifest.source_order_commitment,
-            admission_digest: manifest.reservation_admission_digest,
-            participant_handle: manifest.settlement_field_commitments[0][0],
-            amount_commitment: manifest.settlement_field_commitments[1][0],
-            side_commitment: manifest.field_commitments[0][0],
-            valid_until: manifest.retention_deadline,
-        })
-    }
-}
-
-/// Stored and signed ONLY by the node after its matching execution succeeds.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct NativeFillExecution {
-    pub maker: ExecutedReservationBinding,
-    pub taker: ExecutedReservationBinding,
-    /// Closure is allowed only for the last fill of a fully consumed arriving
-    /// order. Resting remainders stay locked; expiry/cancel releases them.
-    pub taker_may_close: bool,
-}
-
-impl NativeFillExecution {
-    pub fn digest(&self) -> [u8; 32] {
-        let mut hash = Sha256::new().chain_update(b"OCLOB:NATIVE-EXECUTED-RESERVES:v1");
-        for binding in [&self.maker, &self.taker] {
-            for value in [
-                binding.order_commitment,
-                binding.source_order_commitment,
-                binding.admission_digest,
-                binding.participant_handle,
-                binding.amount_commitment,
-                binding.side_commitment,
-            ] {
-                hash.update(value);
-            }
-            hash.update(binding.valid_until.to_be_bytes());
-        }
-        hash.update([u8::from(self.taker_may_close)]);
-        hash.finalize().into()
-    }
-}
-
-/// The encrypted authority is opened only for this already-matched pair.
-/// This wire deliberately cannot contain an order or any amount opening.
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct NativeReservationAuthority {
-    pub admission: ReservationAdmission,
-    pub permit: ReservationPermit,
-    pub reserve_reblinding: [u8; 32],
-}
-
-impl From<&VerifiedReservationAuthority> for NativeReservationAuthority {
-    fn from(value: &VerifiedReservationAuthority) -> Self {
-        Self {
-            admission: value.admission.clone(),
-            permit: value.permit.clone(),
-            reserve_reblinding: value.reserve_reblinding.to_bytes(),
-        }
-    }
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct NativeFillAuthorizationRequest {
-    pub round_id: [u8; 32],
-    pub slot: usize,
-    pub fill: ApplicationNoteFill,
-    pub maker: NativeReservationAuthority,
-    pub taker: NativeReservationAuthority,
-}
+use super::*;
 
 #[derive(Clone)]
 pub struct NativeReservationTrust {
     pub venue_id: [u8; 32],
     pub defmi_id: [u8; 32],
-    pub issuer: VerifyingKey,
+    pub issuer: Vec<u8>,
 }
 
 /// Installed in the OCLOB listener, not selected by a caller. It ties the
@@ -167,7 +50,7 @@ impl ApplicationStatementVerifier for NativeFillVerifier<'_> {
             );
         }
         let instruction =
-            qomm_zkpi::wire::decode(&fill.instruction).map_err(|error| error.to_string())?;
+            zkpi::wire::decode(&fill.instruction).map_err(|error| error.to_string())?;
         if instruction.digest() != evidence.payment_digest
             || instruction.nonce != evidence.job_id
             || self.execution.maker.participant_handle != evidence.maker_handle
@@ -192,6 +75,30 @@ impl ApplicationStatementVerifier for NativeFillVerifier<'_> {
                 fill.cash_asset,
             )
         };
+        let claim_issue = native_claim_authorization_issue_from_sequences(
+            &instruction,
+            &request.maker,
+            &request.taker,
+            maker_head.sequence,
+            taker_head.sequence,
+        )?;
+        let (payer_signer, payee_signer) = if evidence.maker_is_payer {
+            (
+                self.execution.maker.order_signer,
+                self.execution.taker.order_signer,
+            )
+        } else {
+            (
+                self.execution.taker.order_signer,
+                self.execution.maker.order_signer,
+            )
+        };
+        request
+            .claim_authorizations
+            .verify(&claim_issue, payer_signer, payee_signer)?;
+        request
+            .claim_authorizations
+            .verify_openings(&fill.openings)?;
         if maker_head.close || (taker_head.close && !self.execution.taker_may_close) {
             return Err("native fill cannot release a resting or still-active reservation".into());
         }
@@ -261,13 +168,15 @@ impl ApplicationStatementVerifier for NativeFillVerifier<'_> {
             if opening.threshold != 3 || ids.as_slice() != SIGNING_QUORUM {
                 return Err("native opening has another reconstruction quorum".into());
             }
+            if own_wire.blinding_adjustment != Scalar::ZERO.to_bytes() {
+                return Err("native fill changed the node's opening blinding adjustment".into());
+            }
             let expected = json!({
                 "party": own_wire.party,
                 "context": hex::encode(opening.context),
                 "recipient_view": hex::encode(opening.recipient_view),
-                "ephemeral": hex::encode(own_wire.ephemeral),
-                "masked_value": hex::encode(own_wire.masked_value),
-                "masked_blinding": hex::encode(own_wire.masked_blinding),
+                "recipient_public": own_wire.recipient_public,
+                "sealed": own_wire.sealed,
             });
             if own != &expected {
                 return Err("native fill changed the node's encrypted opening contribution".into());
@@ -308,7 +217,7 @@ impl NativeFillVerifier<'_> {
         self.verify_group()?;
         let fill = &self.request.fill;
         let instruction =
-            qomm_zkpi::wire::decode(&fill.instruction).map_err(|error| error.to_string())?;
+            zkpi::wire::decode(&fill.instruction).map_err(|error| error.to_string())?;
         let job = collaborative_job_id(
             self.request.round_id,
             self.request.slot,
@@ -345,6 +254,30 @@ impl NativeFillVerifier<'_> {
                 fill.cash_asset,
             )
         };
+        let claim_issue = native_claim_authorization_issue_from_sequences(
+            &instruction,
+            &self.request.maker,
+            &self.request.taker,
+            maker_head.sequence,
+            taker_head.sequence,
+        )?;
+        let (payer_signer, payee_signer) = if payer == maker {
+            (
+                self.execution.maker.order_signer,
+                self.execution.taker.order_signer,
+            )
+        } else {
+            (
+                self.execution.taker.order_signer,
+                self.execution.maker.order_signer,
+            )
+        };
+        self.request
+            .claim_authorizations
+            .verify(&claim_issue, payer_signer, payee_signer)?;
+        self.request
+            .claim_authorizations
+            .verify_openings(&fill.openings)?;
         if maker_head.close || (taker_head.close && !self.execution.taker_may_close) {
             return Err("finalized fill closes an active order reservation".into());
         }
@@ -401,6 +334,8 @@ impl NativeFillVerifier<'_> {
             || authority.admission.side_commitment != executed.side_commitment
             || authority.admission.valid_until < executed.valid_until
             || authority.admission.valid_until < deadline
+            || authority.order_signer == [0; 32]
+            || authority.order_signer != executed.order_signer
             || head.hold_id != authority.permit.reservation_id
             || head.reserve_reblinding != authority.reserve_reblinding
             || asset != authority.permit.asset_id
@@ -495,6 +430,102 @@ pub fn project_pending_native_head(
 
 /// Construct a candidate from a proved fill and already-read canonical heads.
 /// Nodes still perform their independent local verification before signing.
+pub fn native_claim_authorization_issue(
+    proof: &CollaborativeFillProof,
+    maker: &NativeReservationAuthority,
+    taker: &NativeReservationAuthority,
+    maker_head: &CanonicalApplicationReservation,
+    taker_head: &CanonicalApplicationReservation,
+) -> Result<NativeClaimAuthorizationIssue, String> {
+    maker
+        .claim_authorization_endpoint
+        .validate()
+        .map_err(|error| error.to_string())?;
+    taker
+        .claim_authorization_endpoint
+        .validate()
+        .map_err(|error| error.to_string())?;
+    if maker_head.status != "active"
+        || taker_head.status != "active"
+        || maker_head.binding.hold_id != maker.permit.reservation_id
+        || taker_head.binding.hold_id != taker.permit.reservation_id
+    {
+        return Err("claim authorization requires the current active reservation heads".into());
+    }
+    native_claim_authorization_issue_from_sequences(
+        &proof.instruction,
+        maker,
+        taker,
+        maker_head.sequence,
+        taker_head.sequence,
+    )
+}
+
+pub(super) fn native_claim_authorization_issue_from_sequences(
+    instruction: &zkpi::Instruction,
+    maker: &NativeReservationAuthority,
+    taker: &NativeReservationAuthority,
+    maker_sequence: u64,
+    taker_sequence: u64,
+) -> Result<NativeClaimAuthorizationIssue, String> {
+    maker
+        .claim_authorization_endpoint
+        .validate()
+        .map_err(|error| error.to_string())?;
+    taker
+        .claim_authorization_endpoint
+        .validate()
+        .map_err(|error| error.to_string())?;
+    let payer_handle = instruction.payer_handle.compress().to_bytes();
+    let payee_handle = instruction.payee_handle.compress().to_bytes();
+    let (payer, payee) = if maker.permit.participant_handle == payer_handle
+        && taker.permit.participant_handle == payee_handle
+    {
+        (
+            NativeClaimReservation {
+                reservation_id: maker.permit.reservation_id,
+                participant_handle: maker.permit.participant_handle,
+                asset_id: maker.permit.asset_id,
+                sequence: maker_sequence,
+            },
+            NativeClaimReservation {
+                reservation_id: taker.permit.reservation_id,
+                participant_handle: taker.permit.participant_handle,
+                asset_id: taker.permit.asset_id,
+                sequence: taker_sequence,
+            },
+        )
+    } else if taker.permit.participant_handle == payer_handle
+        && maker.permit.participant_handle == payee_handle
+    {
+        (
+            NativeClaimReservation {
+                reservation_id: taker.permit.reservation_id,
+                participant_handle: taker.permit.participant_handle,
+                asset_id: taker.permit.asset_id,
+                sequence: taker_sequence,
+            },
+            NativeClaimReservation {
+                reservation_id: maker.permit.reservation_id,
+                participant_handle: maker.permit.participant_handle,
+                asset_id: maker.permit.asset_id,
+                sequence: maker_sequence,
+            },
+        )
+    } else {
+        return Err("proved claim recipients differ from the reservation participants".into());
+    };
+    let issue = NativeClaimAuthorizationIssue {
+        version: CLAIM_AUTHORIZATION_ISSUE_VERSION,
+        instruction_nullifier: instruction.nullifier(),
+        payer,
+        payee,
+    };
+    issue.validate()?;
+    Ok(issue)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_native_fill(
     proof: &CollaborativeFillProof,
     scope: ApplicationReserveScope,
@@ -502,6 +533,7 @@ pub fn prepare_native_fill(
     taker: &NativeReservationAuthority,
     maker_head: &CanonicalApplicationReservation,
     taker_head: &CanonicalApplicationReservation,
+    claim_authorizations: &NativeFillClaimAuthorizations,
     close_taker: bool,
 ) -> Result<ApplicationNoteFill, String> {
     if maker_head.state_root == [0; 32] || maker_head.state_root != taker_head.state_root {
@@ -549,6 +581,9 @@ pub fn prepare_native_fill(
     if proof.asset_id != securities_asset {
         return Err("native asset rail differs from the proved asset".into());
     }
+    let claim_issue =
+        native_claim_authorization_issue(proof, maker, taker, maker_head, taker_head)?;
+    claim_authorizations.validate(&claim_issue)?;
     Ok(ApplicationNoteFill {
         version: 2,
         pq_committee: proof.pq_committee.clone(),
@@ -561,16 +596,32 @@ pub fn prepare_native_fill(
         cash_asset,
         securities,
         cash,
-        instruction: qomm_zkpi::wire::encode(&proof.instruction),
+        instruction: zkpi::wire::encode(&proof.instruction),
         dvp_proofs: encode_dvp_proofs(&proof.dvp_proofs)?,
         cash_commitment: proof.cash_commitment.compress().to_bytes(),
         asset_link_announcement: proof.asset_link.announcement.compress().to_bytes(),
         asset_link_response: proof.asset_link.response.to_bytes(),
         openings: [
-            ApplicationOpening::from_domain(&proof.securities_delivery_opening)?,
-            ApplicationOpening::from_domain(&proof.securities_refund_opening)?,
-            ApplicationOpening::from_domain(&proof.cash_delivery_opening)?,
-            ApplicationOpening::from_domain(&proof.cash_refund_opening)?,
+            ApplicationOpening::from_domain(
+                &proof.securities_delivery_opening,
+                claim_issue.instruction_nullifier,
+                claim_authorizations.authorization(NativeClaimLeg::SecuritiesDelivery)?,
+            )?,
+            ApplicationOpening::from_domain(
+                &proof.securities_refund_opening,
+                claim_issue.instruction_nullifier,
+                claim_authorizations.authorization(NativeClaimLeg::SecuritiesRefund)?,
+            )?,
+            ApplicationOpening::from_domain(
+                &proof.cash_delivery_opening,
+                claim_issue.instruction_nullifier,
+                claim_authorizations.authorization(NativeClaimLeg::CashDelivery)?,
+            )?,
+            ApplicationOpening::from_domain(
+                &proof.cash_refund_opening,
+                claim_issue.instruction_nullifier,
+                claim_authorizations.authorization(NativeClaimLeg::CashRefund)?,
+            )?,
         ],
         committee_public: proof
             .frost_public
@@ -578,7 +629,27 @@ pub fn prepare_native_fill(
             .map_err(|error| error.to_string())?,
         signature: Vec::new(),
         batch: None,
+        optimistic: None,
     })
+}
+
+/// Bind the optional mode before collecting the normal monetary certificate.
+/// The signed reference makes stripping the finality gate invalidate that
+/// certificate, and the canonical VM rechecks the claim independently.
+pub fn bind_optimistic_finality(
+    fill: &mut ApplicationNoteFill,
+    transition: &oclob_proofs::optimistic::FinalizedOptimisticTransition,
+) -> Result<(), String> {
+    use oclob_proofs::optimistic::TransitionAuthorization;
+    if !fill.signature.is_empty() || fill.pq_authorization.is_some() || fill.optimistic.is_some() {
+        return Err("optimistic finality must be bound before the fill is certified".into());
+    }
+    if fill.mpc_result_digest != transition.statement().mpc_output_digest {
+        return Err("optimistic transition belongs to another MPC result".into());
+    }
+    fill.optimistic = Some(transition.reference().clone());
+    fill.signing_message()?;
+    Ok(())
 }
 
 /// Call only after `complete` has persisted the signing parties' local proof
@@ -603,9 +674,8 @@ pub fn certify_native_fill<T: ProofPartyRpc>(
             return Err("native node authorized a different settlement".into());
         }
     }
-    let public =
-        qomm_zkpi::frost::keys::PublicKeyPackage::deserialize(&request.fill.committee_public)
-            .map_err(|error| error.to_string())?;
+    let public = zkpi::frost::keys::PublicKeyPackage::deserialize(&request.fill.committee_public)
+        .map_err(|error| error.to_string())?;
     let signed = distributed_hybrid_sign(
         parties,
         &SIGNING_QUORUM,
@@ -621,7 +691,3 @@ pub fn certify_native_fill<T: ProofPartyRpc>(
     fill.pq_authorization = Some(signed.pq);
     Ok(fill)
 }
-
-#[cfg(test)]
-#[path = "native_tests.rs"]
-mod tests;
