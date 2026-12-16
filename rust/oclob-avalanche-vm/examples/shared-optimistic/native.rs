@@ -21,6 +21,7 @@ pub fn wall() -> u64 {
         .expect("clock")
         .as_secs()
 }
+#[allow(dead_code)]
 pub fn moment(logical: u64) -> u64 {
     if enabled() {
         wall()
@@ -28,6 +29,7 @@ pub fn moment(logical: u64) -> u64 {
         logical
     }
 }
+#[allow(dead_code)]
 pub fn wait_until(deadline: u64) {
     if enabled() {
         while wall() <= deadline {
@@ -39,11 +41,12 @@ pub fn wait_until(deadline: u64) {
 pub struct Network {
     pub clients: Vec<AvalancheRpcClient>,
     pub chain_id: String,
+    #[allow(dead_code)]
     pub output: PathBuf,
 }
 impl Network {
     pub fn connect(
-        output: &PathBuf,
+        output: &std::path::Path,
         signers: &BTreeMap<String, GovernanceSigner>,
     ) -> Result<Option<Self>, String> {
         if !enabled() {
@@ -99,7 +102,7 @@ impl Network {
         let network = Self {
             clients,
             chain_id,
-            output: output.clone(),
+            output: output.to_path_buf(),
         };
         network.roots(State::default().root())?;
         Ok(Some(network))
@@ -125,6 +128,7 @@ impl Network {
         }
     }
 
+    #[allow(dead_code)]
     pub fn accept(
         &self,
         transaction: &TransactionEnvelope,
@@ -177,6 +181,7 @@ impl Network {
         Ok((block, bytes, receipt))
     }
 
+    #[allow(dead_code)]
     pub fn reject(
         &self,
         tx: &[u8],

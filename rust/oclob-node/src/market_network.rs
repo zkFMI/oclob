@@ -93,6 +93,7 @@ impl<'de> Deserialize<'de> for LocalLifecycleReceipt {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(untagged)]
+        #[allow(clippy::large_enum_variant)]
         enum Stored {
             Public(MarketLifecycleIngress),
             Legacy(Box<LegacyLifecycleIngress>),
@@ -137,6 +138,7 @@ impl MarketLifecycleIngress {
 
 #[derive(Deserialize, Serialize)]
 #[serde(untagged)]
+#[allow(clippy::large_enum_variant)]
 enum MarketRequest {
     Lifecycle(MarketLifecycleIngress),
     Order(MarketIngress),

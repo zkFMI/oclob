@@ -140,6 +140,7 @@ impl Run {
         }
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
     fn case(
         &mut self,
         label: &str,

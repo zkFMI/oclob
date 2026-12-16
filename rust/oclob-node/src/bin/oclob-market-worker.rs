@@ -133,38 +133,37 @@ fn run() -> Result<(), String> {
             }
             None => None,
         };
-    let pqc_rpc: Option<Arc<dyn oclob_node::pqc_producer::PqcDefmiRpc>> = match std::env::var(
-        "OCLOB_PQC_DEFMI_RPC_URL",
-    )
-    .ok()
-    .filter(|url| !url.trim().is_empty())
-    {
-        Some(url) => {
-            let pin = parse_pin("OCLOB_PQC_DEFMI_RPC_CERT_SHA256")?;
-            let tls = oclob_node::network::client_tls_context(
-                &coordinator.tls_certificate,
-                &coordinator.tls_private_key,
-                &coordinator.tls_ca,
-            )
-            .map_err(err)?;
-            Some(
-                Arc::new(oclob_node::pqc_producer::PinnedTlsJsonRpcClient::new(
-                    &url,
-                    tls,
-                    pin,
-                    Duration::from_secs(120),
-                    oclob_node::pqc_producer::MAX_DEFMI_RPC_RESPONSE_BYTES,
-                )?) as Arc<dyn oclob_node::pqc_producer::PqcDefmiRpc>,
-            )
-        }
-        None if config.deployment_crypto_policy.mode == zkfmi_crypto::mode::PqcMode::On => {
-            return Err(
+    let pqc_rpc: Option<Arc<dyn oclob_node::pqc_producer::PqcDefmiRpc>> =
+        match std::env::var("OCLOB_PQC_DEFMI_RPC_URL")
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+        {
+            Some(url) => {
+                let pin = parse_pin("OCLOB_PQC_DEFMI_RPC_CERT_SHA256")?;
+                let tls = oclob_node::network::client_tls_context(
+                    &coordinator.tls_certificate,
+                    &coordinator.tls_private_key,
+                    &coordinator.tls_ca,
+                )
+                .map_err(err)?;
+                Some(
+                    Arc::new(oclob_node::pqc_producer::PinnedTlsJsonRpcClient::new(
+                        &url,
+                        tls,
+                        pin,
+                        Duration::from_secs(120),
+                        oclob_node::pqc_producer::MAX_DEFMI_RPC_RESPONSE_BYTES,
+                    )?) as Arc<dyn oclob_node::pqc_producer::PqcDefmiRpc>,
+                )
+            }
+            None if config.deployment_crypto_policy.mode == zkfmi_crypto::mode::PqcMode::On => {
+                return Err(
                 "PqcMode::On requires OCLOB_PQC_DEFMI_RPC_URL and OCLOB_PQC_DEFMI_RPC_CERT_SHA256"
                     .into(),
             );
-        }
-        None => None,
-    };
+            }
+            None => None,
+        };
     let engine = NativeMarketRuntime {
         cluster: cluster.clone(),
         coordinator,

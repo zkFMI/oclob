@@ -27,6 +27,8 @@ use crate::pqc_settlement::{
     canonical_market_id, canonical_match_id, PqcMatchSettlementProof, PqcRoundSettlementBundle,
     PqcSlotSettlement,
 };
+
+type SlotReservationMap = Arc<Mutex<BTreeMap<([u8; 32], usize), (Reservation, Reservation)>>>;
 use defmi::pqc_notes::venue::transport::{
     draft_fill_node, prove_fill_node, NodeFillShares, PqMeshChannel, PqVenuePeer,
 };
@@ -532,8 +534,7 @@ impl DistributedPqcProducerCoordinator {
                 })
                 .collect(),
         );
-        let slot_reservations: Arc<Mutex<BTreeMap<([u8; 32], usize), (Reservation, Reservation)>>> =
-            Arc::new(Mutex::new(BTreeMap::new()));
+        let slot_reservations: SlotReservationMap = Arc::new(Mutex::new(BTreeMap::new()));
 
         let rpc_server = PinnedTlsJsonRpcServer::start(
             bind_addr,
@@ -663,7 +664,7 @@ fn produce_via_remote_peers(
     execution: &AgreedRoundExecution,
     slots: &[usize],
     inline_reservations: &BTreeMap<usize, (Reservation, Reservation)>,
-    registered_reservations: &Arc<Mutex<BTreeMap<([u8; 32], usize), (Reservation, Reservation)>>>,
+    registered_reservations: &SlotReservationMap,
     peer_clients: &Arc<Vec<RemotePeerClient>>,
     wire_peers: &Arc<Vec<WirePeerEndpoint>>,
     action_authorizer: &Arc<Mutex<dyn PqcActionAuthorizer + Send>>,

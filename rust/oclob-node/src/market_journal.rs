@@ -689,6 +689,15 @@ fn is_expiry_of_unplanned_order(
         && expiry.previous_certificate == votes.previous_certificate
 }
 
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+fn is_lifecycle_receipt_id(id: &str) -> bool {
+    id.strip_prefix("lifecycle:")
+        .is_some_and(|suffix| !suffix.contains(':'))
+}
+
 #[cfg(test)]
 mod unplanned_order_tests {
     use super::*;
@@ -728,12 +737,4 @@ mod unplanned_order_tests {
         expiry.sequence += 1;
         assert!(!is_expiry_of_unplanned_order(&votes, &command, &expiry));
     }
-}
-fn err(e: impl std::fmt::Display) -> String {
-    e.to_string()
-}
-
-fn is_lifecycle_receipt_id(id: &str) -> bool {
-    id.strip_prefix("lifecycle:")
-        .is_some_and(|suffix| !suffix.contains(':'))
 }

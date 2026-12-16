@@ -373,8 +373,8 @@ impl ServiceMesh {
         let deadline = Instant::now() + timeout;
         let mut outputs: Vec<Option<String>> = vec![None; MPC_PARTIES];
         loop {
-            for party in 0..MPC_PARTIES {
-                if outputs[party].is_some() {
+            for (party, slot) in outputs.iter_mut().enumerate().take(MPC_PARTIES) {
+                if slot.is_some() {
                     continue;
                 }
                 if let Some(status) = self.children[party].try_wait()? {
@@ -391,7 +391,7 @@ impl ServiceMesh {
                 if let Some(end) = pending.find(&marker) {
                     let segment_len = end + marker.len();
                     self.consumed[party] += segment_len as u64;
-                    outputs[party] = Some(pending[..segment_len].to_string());
+                    *slot = Some(pending[..segment_len].to_string());
                 }
             }
             if outputs.iter().all(Option::is_some) {
