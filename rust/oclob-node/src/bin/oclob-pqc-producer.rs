@@ -13,13 +13,13 @@ use defmi_avalanche_vm::research_pqc_notes::Action;
 use defmi_avalanche_vm::state::State;
 use oclob_node::deployment_policy::require_installed_proof_backend;
 use oclob_node::market_network::MarketServiceConfig;
-use oclob_node::network::{ClusterPublicConfig, client_tls_context, server_tls_context};
+use oclob_node::network::{client_tls_context, server_tls_context, ClusterPublicConfig};
 use oclob_node::pqc_distributed_service::{
     DistributedPqcProducerCoordinator, PqcPeerIdentityFile, PqcVenuePeerService,
     RemotePqcPeerConfig,
 };
 use oclob_node::pqc_producer::PqcActionAuthorizer;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{de::DeserializeOwned, Deserialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::SocketAddr;
@@ -220,8 +220,8 @@ fn run() -> Result<(), String> {
         .unwrap_or_else(|_| "/pqc-producer-identity/tls.pem".to_owned());
     let tls_key = std::env::var("OCLOB_PQC_PRODUCER_TLS_KEY")
         .unwrap_or_else(|_| "/pqc-producer-identity/tls-key.pem".to_owned());
-    let tls_ca = std::env::var("OCLOB_PQC_PRODUCER_TLS_CA")
-        .unwrap_or_else(|_| "/public/ca.pem".to_owned());
+    let tls_ca =
+        std::env::var("OCLOB_PQC_PRODUCER_TLS_CA").unwrap_or_else(|_| "/public/ca.pem".to_owned());
     let server_tls = server_tls_context(&tls_cert, &tls_key, &tls_ca).map_err(|e| e.to_string())?;
     let expected_policy = config.deployment_crypto_policy.clone();
 

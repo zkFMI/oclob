@@ -1,14 +1,14 @@
 //! Resident native market. Financial input enters through authenticated intake,
 //! not scenario files. The separate acceptance mode only observes actual work.
 use oclob_node::market_journal::MarketJournal;
-use oclob_node::market_network::{MarketServiceConfig, serve};
+use oclob_node::market_network::{serve, MarketServiceConfig};
 use oclob_node::market_runtime::NativeMarketRuntime;
 use oclob_node::network::{
-    ClientIdentityConfig, ClusterPublicConfig, load_secret_32, server_tls_context,
+    load_secret_32, server_tls_context, ClientIdentityConfig, ClusterPublicConfig,
 };
-use oclob_settlement::native::{NativeFillAuthorizationRequest, claim_authorization_evidence};
+use oclob_settlement::native::{claim_authorization_evidence, NativeFillAuthorizationRequest};
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -96,8 +96,8 @@ fn run() -> Result<(), String> {
     let parse_pin = |var: &str| -> Result<[u8; 32], String> {
         let hex_val = std::env::var(var)
             .map_err(|_| format!("{var} is required when overriding a PQC TLS endpoint"))?;
-        let bytes = hex::decode(hex_val.trim())
-            .map_err(|_| format!("{var} must be 64 hex characters"))?;
+        let bytes =
+            hex::decode(hex_val.trim()).map_err(|_| format!("{var} must be 64 hex characters"))?;
         bytes
             .try_into()
             .map_err(|_| format!("{var} must be 32 bytes"))
@@ -133,37 +133,38 @@ fn run() -> Result<(), String> {
             }
             None => None,
         };
-    let pqc_rpc: Option<Arc<dyn oclob_node::pqc_producer::PqcDefmiRpc>> =
-        match std::env::var("OCLOB_PQC_DEFMI_RPC_URL")
-            .ok()
-            .filter(|url| !url.trim().is_empty())
-        {
-            Some(url) => {
-                let pin = parse_pin("OCLOB_PQC_DEFMI_RPC_CERT_SHA256")?;
-                let tls = oclob_node::network::client_tls_context(
-                    &coordinator.tls_certificate,
-                    &coordinator.tls_private_key,
-                    &coordinator.tls_ca,
-                )
-                .map_err(err)?;
-                Some(Arc::new(
-                    oclob_node::pqc_producer::PinnedTlsJsonRpcClient::new(
-                        &url,
-                        tls,
-                        pin,
-                        Duration::from_secs(120),
-                        oclob_node::pqc_producer::MAX_DEFMI_RPC_RESPONSE_BYTES,
-                    )?,
-                ) as Arc<dyn oclob_node::pqc_producer::PqcDefmiRpc>)
-            }
-            None if config.deployment_crypto_policy.mode == zkfmi_crypto::mode::PqcMode::On => {
-                return Err(
-                    "PqcMode::On requires OCLOB_PQC_DEFMI_RPC_URL and OCLOB_PQC_DEFMI_RPC_CERT_SHA256"
-                        .into(),
-                );
-            }
-            None => None,
-        };
+    let pqc_rpc: Option<Arc<dyn oclob_node::pqc_producer::PqcDefmiRpc>> = match std::env::var(
+        "OCLOB_PQC_DEFMI_RPC_URL",
+    )
+    .ok()
+    .filter(|url| !url.trim().is_empty())
+    {
+        Some(url) => {
+            let pin = parse_pin("OCLOB_PQC_DEFMI_RPC_CERT_SHA256")?;
+            let tls = oclob_node::network::client_tls_context(
+                &coordinator.tls_certificate,
+                &coordinator.tls_private_key,
+                &coordinator.tls_ca,
+            )
+            .map_err(err)?;
+            Some(
+                Arc::new(oclob_node::pqc_producer::PinnedTlsJsonRpcClient::new(
+                    &url,
+                    tls,
+                    pin,
+                    Duration::from_secs(120),
+                    oclob_node::pqc_producer::MAX_DEFMI_RPC_RESPONSE_BYTES,
+                )?) as Arc<dyn oclob_node::pqc_producer::PqcDefmiRpc>,
+            )
+        }
+        None if config.deployment_crypto_policy.mode == zkfmi_crypto::mode::PqcMode::On => {
+            return Err(
+                "PqcMode::On requires OCLOB_PQC_DEFMI_RPC_URL and OCLOB_PQC_DEFMI_RPC_CERT_SHA256"
+                    .into(),
+            );
+        }
+        None => None,
+    };
     let engine = NativeMarketRuntime {
         cluster: cluster.clone(),
         coordinator,

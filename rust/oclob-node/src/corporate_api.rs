@@ -9,12 +9,12 @@ use crate::network::{
     certificate_fingerprint, client_tls_context, ClientIdentityConfig, ClusterPublicConfig,
     ServerTlsConfig,
 };
+use defmi::application_settlement::ApplicationNoteFill;
+use defmi::avalanche::AvalancheClient;
 use oclob_settlement::native::{
     project_pending_native_head, NativeClaimAuthorizationIssue,
     NativeParticipantClaimAuthorizations,
 };
-use defmi::application_settlement::ApplicationNoteFill;
-use defmi::avalanche::AvalancheClient;
 use serde::{Deserialize, Serialize};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::time::Duration;
@@ -310,9 +310,9 @@ impl CorporateApi {
         use defmi::avalanche::{AvalancheClient, AvalancheNoteBridge};
         use defmi::facility::QuorumAuthorizer;
         use defmi::notes::{note_nullifier, Wallet};
+        use std::collections::BTreeMap;
         use zkfmi_zk::pedersen::Pedersen;
         use zkpi::handles::Identity;
-        use std::collections::BTreeMap;
         let client = private_client(&self.config, &self.identity)?.chain()?;
         let root = client.state_root()?;
         let facility = if self.journal.reservations()?.is_empty() {

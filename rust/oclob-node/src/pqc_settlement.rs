@@ -20,7 +20,7 @@
 use crate::edge_client::AgreedRoundExecution;
 use defmi::pqc_notes::{Digest512, Operation};
 use defmi_avalanche_vm::research_pqc_notes::{
-    BasisRequest, MAX_PROOF_BYTES, OperationRef, PROOF_CHUNK_BYTES, ProofChunk, TransitionRequest,
+    BasisRequest, OperationRef, ProofChunk, TransitionRequest, MAX_PROOF_BYTES, PROOF_CHUNK_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
@@ -233,7 +233,9 @@ impl PqcRoundSettlementBundle {
                 expected_output,
             )?;
             if op_id != expected_op_id {
-                return Err("PQC slot operation_id_hex disagrees with canonical_pqc_operation_id".into());
+                return Err(
+                    "PQC slot operation_id_hex disagrees with canonical_pqc_operation_id".into(),
+                );
             }
             let stmt_digest = entry.statement_digest()?;
             let proof_sha512 = entry.proof_sha512()?;
@@ -288,8 +290,8 @@ impl PqcRoundSettlementBundle {
             };
             match &transition.basis {
                 BasisRequest::Reservations { reservation_ids }
-                    if reservation_ids.as_slice()
-                        == [securities_reservation, cash_reservation] => {}
+                    if reservation_ids.as_slice() == [securities_reservation, cash_reservation] => {
+                }
                 _ => {
                     return Err(
                         "begin_params basis reservations do not match Fill operation reservations"

@@ -1,18 +1,18 @@
 //! Scenario-independent native market pipeline. Inputs are certified encrypted
 //! orders; all matching and cryptographic work uses the existing node/DeFMI APIs.
-use crate::PrivateStateFinality;
 use crate::corporate_api::request_claim_authorizations;
 use crate::edge_client::{
-    AgreedRoundExecution, collect_order_certificate, collect_threshold_capability_release,
-    execute_agreed_round, finalize_agreed_private_state,
+    collect_order_certificate, collect_threshold_capability_release, execute_agreed_round,
+    finalize_agreed_private_state, AgreedRoundExecution,
 };
 use crate::executor::RoundPlan;
 use crate::market_journal::{MarketBookEntry, MarketCompletedRound, MarketJournal};
 use crate::market_network::MarketServiceConfig;
-use crate::native_finality::{NativeFinalityRecord, NativeFinalityRequest, aggregate_finality};
+use crate::native_finality::{aggregate_finality, NativeFinalityRecord, NativeFinalityRequest};
 use crate::network::{
-    ClientIdentityConfig, ClusterPublicConfig, client_tls_context, load_application_signing_seed,
+    client_tls_context, load_application_signing_seed, ClientIdentityConfig, ClusterPublicConfig,
 };
+use crate::PrivateStateFinality;
 use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
 use defmi::application_reservation::ApplicationReserveScope;
 use defmi::application_settlement::ApplicationNoteFillBatch;
@@ -21,12 +21,12 @@ use defmi::facility::QuorumAuthorizer;
 use oclob_core::application_crypto::SigningKey;
 use oclob_ordering::OrderCertificate;
 use oclob_settlement::collaborative::{
-    CollaborativeFillRequest, collaborative_job_id, load_fill, prove_fill,
+    collaborative_job_id, load_fill, prove_fill, CollaborativeFillRequest,
 };
 use oclob_settlement::native::{
-    NativeFillAuthorizationRequest, NativeFillClaimAuthorizations, NativeReservationAuthority,
     certify_native_fill, native_batch_binding, native_claim_authorization_issue,
-    prepare_native_fill, project_pending_native_head,
+    prepare_native_fill, project_pending_native_head, NativeFillAuthorizationRequest,
+    NativeFillClaimAuthorizations, NativeReservationAuthority,
 };
 use oclob_settlement::pretrade::PrivateAdmissionClient;
 use serde::{Deserialize, Serialize};
@@ -385,34 +385,36 @@ impl NativeMarketRuntime {
             &self.config.base_asset,
             &self.config.quote_asset,
         );
-        let bundle: crate::pqc_settlement::PqcRoundSettlementBundle =
-            match self.journal.load_pqc_settlement_bundle(id)? {
-                Some(saved) => saved,
-                None => {
-                    let provider = self.pqc_provider.as_ref().ok_or(
+        let bundle: crate::pqc_settlement::PqcRoundSettlementBundle = match self
+            .journal
+            .load_pqc_settlement_bundle(id)?
+        {
+            Some(saved) => saved,
+            None => {
+                let provider = self.pqc_provider.as_ref().ok_or(
                         "PqcMode::On settlement requires a configured PqcSettlementProvider or durable pqc-settlement bundle",
                     )?;
-                    let produced = provider.produce_round_bundle(
-                        &self.config.deployment_crypto_policy,
-                        self.config.base_asset,
-                        self.config.quote_asset,
-                        plan,
-                        execution,
-                        slots,
-                    )?;
-                    self.journal.save_pqc_settlement_bundle(
-                        id,
-                        &produced,
-                        &self.config.deployment_crypto_policy,
-                        market_id,
-                        plan.round_id,
-                        output,
-                        slots,
-                        execution,
-                        now()?,
-                    )?
-                }
-            };
+                let produced = provider.produce_round_bundle(
+                    &self.config.deployment_crypto_policy,
+                    self.config.base_asset,
+                    self.config.quote_asset,
+                    plan,
+                    execution,
+                    slots,
+                )?;
+                self.journal.save_pqc_settlement_bundle(
+                    id,
+                    &produced,
+                    &self.config.deployment_crypto_policy,
+                    market_id,
+                    plan.round_id,
+                    output,
+                    slots,
+                    execution,
+                    now()?,
+                )?
+            }
+        };
         bundle.verify_all(
             &self.config.deployment_crypto_policy,
             market_id,

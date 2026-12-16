@@ -4,23 +4,23 @@ use crate::market_journal::MarketJournal;
 use crate::market_network::{MarketEndpoint, MarketServiceConfig};
 use crate::market_runtime::NativeMarketRuntime;
 use crate::network::{
-    ClientIdentityConfig, ClusterNodePublic, ClusterPublicConfig, certificate_fingerprint,
-    client_tls_context, server_tls_context,
+    certificate_fingerprint, client_tls_context, server_tls_context, ClientIdentityConfig,
+    ClusterNodePublic, ClusterPublicConfig,
 };
 use crate::pqc_distributed_service::{
-    DistributedPqcProducerCoordinator, ENROLL_SHARE_METHOD, PqcPeerIdentityFile,
-    PqcVenuePeerService, REGISTER_SLOT_RESERVATIONS_METHOD, RemotePqcPeerConfig,
+    DistributedPqcProducerCoordinator, PqcPeerIdentityFile, PqcVenuePeerService,
+    RemotePqcPeerConfig, ENROLL_SHARE_METHOD, REGISTER_SLOT_RESERVATIONS_METHOD,
 };
 use crate::pqc_producer_server::PinnedTlsJsonRpcServer;
 use crate::pqc_rpc::decode_http_body;
 use defmi::facility::QuorumAuthorizer;
-use defmi::governance::{GovernanceSigner, public_development_keys_for_policy};
+use defmi::governance::{public_development_keys_for_policy, GovernanceSigner};
 use defmi::pqc_notes::proof::{self, Basis, Escrow, IssuanceTerms, Recipient, SpentNote, Window};
 use defmi::pqc_notes::{NoteOpening, SpendingKey};
 use defmi_avalanche_vm::research_pqc_notes::{BEGIN_METHOD, CHUNK_METHOD, COMMIT_METHOD};
 use defmi_avalanche_vm::state::State;
 use oclob_core::application_crypto::SigningKey;
-use oclob_core::{MAX_MATCH_SLOTS, MpcBatchResult, MpcSlotResult, OrderCommitment};
+use oclob_core::{MpcBatchResult, MpcSlotResult, OrderCommitment, MAX_MATCH_SLOTS};
 use oclob_edge::{NodeDecryptionKey, NodeEncryptionKey};
 use oclob_ordering::OrderingCommittee;
 use openssl::asn1::Asn1Time;
@@ -28,10 +28,12 @@ use openssl::bn::{BigNum, MsbOption};
 use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
 use openssl::pkey::{PKey, Private};
-use openssl::x509::extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName};
-use openssl::x509::{X509, X509NameBuilder};
+use openssl::x509::extension::{
+    BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName,
+};
+use openssl::x509::{X509NameBuilder, X509};
 use rand_core::RngCore;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -137,7 +139,12 @@ fn make_ca() -> (PKey<Private>, X509) {
     (key, builder.build())
 }
 
-fn make_leaf(ca_key: &PKey<Private>, ca_cert: &X509, name: &str, server: bool) -> (PKey<Private>, X509) {
+fn make_leaf(
+    ca_key: &PKey<Private>,
+    ca_cert: &X509,
+    name: &str,
+    server: bool,
+) -> (PKey<Private>, X509) {
     let key = zkfmi_crypto::tls::generate_authentication_key().unwrap();
     let mut subject = X509NameBuilder::new().unwrap();
     subject.append_entry_by_nid(Nid::COMMONNAME, name).unwrap();
@@ -273,10 +280,7 @@ fn dummy_cluster(
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "oclob-pqc-prod-{}-{suffix}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("oclob-pqc-prod-{}-{suffix}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let journal_path = dir.join("market.journal");
     let node_keys: [NodeEncryptionKey; 7] =
@@ -334,50 +338,45 @@ fn pqc_tls_client_and_http_decoder_reject_plaintext_crlf_and_trailing_chunks() {
     let ssl = client_tls_context(&pki.client_cert, &pki.client_key, &pki.ca_path).unwrap();
 
     // Plaintext http://, CRLF injection, and zero pin must all fail closed.
-    assert!(
-        PinnedTlsJsonRpcClient::new(
-            "http://127.0.0.1:8080/rpc",
-            ssl.clone(),
-            pki.defmi_pin,
-            Duration::from_secs(5),
-            MAX_DEFMI_RPC_RESPONSE_BYTES,
-        )
-        .is_err()
-    );
-    assert!(
-        PinnedTlsJsonRpcClient::new(
-            "https://127.0.0.1:8080/rpc\r\nX-Injected: 1",
-            ssl.clone(),
-            pki.defmi_pin,
-            Duration::from_secs(5),
-            MAX_DEFMI_RPC_RESPONSE_BYTES,
-        )
-        .is_err()
-    );
-    assert!(
-        PinnedTlsJsonRpcClient::new(
-            "https://127.0.0.1:8080/rpc",
-            ssl,
-            [0u8; 32],
-            Duration::from_secs(5),
-            MAX_DEFMI_RPC_RESPONSE_BYTES,
-        )
-        .is_err()
-    );
+    assert!(PinnedTlsJsonRpcClient::new(
+        "http://127.0.0.1:8080/rpc",
+        ssl.clone(),
+        pki.defmi_pin,
+        Duration::from_secs(5),
+        MAX_DEFMI_RPC_RESPONSE_BYTES,
+    )
+    .is_err());
+    assert!(PinnedTlsJsonRpcClient::new(
+        "https://127.0.0.1:8080/rpc\r\nX-Injected: 1",
+        ssl.clone(),
+        pki.defmi_pin,
+        Duration::from_secs(5),
+        MAX_DEFMI_RPC_RESPONSE_BYTES,
+    )
+    .is_err());
+    assert!(PinnedTlsJsonRpcClient::new(
+        "https://127.0.0.1:8080/rpc",
+        ssl,
+        [0u8; 32],
+        Duration::from_secs(5),
+        MAX_DEFMI_RPC_RESPONSE_BYTES,
+    )
+    .is_err());
 
     // Chunked decoder must reject trailing data after terminal 0\r\n\r\n and Content-Length mismatch.
     assert_eq!(
-        decode_http_body("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked", b"2\r\nhi\r\n0\r\n\r\n")
-            .unwrap(),
-        b"hi"
-    );
-    assert!(
         decode_http_body(
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked",
-            b"2\r\nhi\r\n0\r\n\r\nextra"
+            b"2\r\nhi\r\n0\r\n\r\n"
         )
-        .is_err()
+        .unwrap(),
+        b"hi"
     );
+    assert!(decode_http_body(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked",
+        b"2\r\nhi\r\n0\r\n\r\nextra"
+    )
+    .is_err());
     assert!(decode_http_body("HTTP/1.1 200 OK\r\nContent-Length: 5", b"hi").is_err());
 }
 
@@ -398,14 +397,9 @@ fn pqc_distributed_7node_pinned_mtls_multislot_and_recovery_e2e() {
         .iter()
         .map(|(n, s)| (n.clone(), s.verifying_key()))
         .collect();
-    let authorizer = QuorumAuthorizer::new_for_deployment(
-        nodes_vk,
-        3,
-        1,
-        &policy.deployment_id,
-        policy.clone(),
-    )
-    .unwrap();
+    let authorizer =
+        QuorumAuthorizer::new_for_deployment(nodes_vk, 3, 1, &policy.deployment_id, policy.clone())
+            .unwrap();
     let quorum_signers: BTreeMap<String, GovernanceSigner> =
         all_signers.into_iter().take(3).collect();
 
@@ -429,32 +423,33 @@ fn pqc_distributed_7node_pinned_mtls_multislot_and_recovery_e2e() {
         .collect();
 
     // 1. Issue & reserve 2 independent seller securities + 2 independent buyer cash notes.
-    let issue_note = |state: &mut State, asset: [u8; 32], amount: u64, party: &TestParty, ts: u64| {
-        let terms = IssuanceTerms {
-            asset_id: asset,
-            amount,
+    let issue_note =
+        |state: &mut State, asset: [u8; 32], amount: u64, party: &TestParty, ts: u64| {
+            let terms = IssuanceTerms {
+                asset_id: asset,
+                amount,
+            };
+            let draft = proof::draft_issue(
+                &policy,
+                state.root(),
+                fresh_id(),
+                &terms,
+                &[(amount, &party.payee(&policy))],
+                &mut OsRng,
+            )
+            .unwrap();
+            let refs: Vec<&NoteOpening> = draft.outputs.iter().collect();
+            let p = proof::prove(&draft.statement, Basis::Issue(&terms), &[], &refs).unwrap();
+            commit_on_state(
+                state,
+                &authorizer,
+                &quorum_signers,
+                TransitionRequest::new(draft.statement, BasisRequest::Issue { terms }, &p),
+                &p,
+                ts,
+            );
+            draft.outputs.into_iter().next().unwrap()
         };
-        let draft = proof::draft_issue(
-            &policy,
-            state.root(),
-            fresh_id(),
-            &terms,
-            &[(amount, &party.payee(&policy))],
-            &mut OsRng,
-        )
-        .unwrap();
-        let refs: Vec<&NoteOpening> = draft.outputs.iter().collect();
-        let p = proof::prove(&draft.statement, Basis::Issue(&terms), &[], &refs).unwrap();
-        commit_on_state(
-            state,
-            &authorizer,
-            &quorum_signers,
-            TransitionRequest::new(draft.statement, BasisRequest::Issue { terms }, &p),
-            &p,
-            ts,
-        );
-        draft.outputs.into_iter().next().unwrap()
-    };
     let sec0_open = issue_note(&mut vm_state, BASE_ASSET, 100, &seller0, START_TIME);
     let sec1_open = issue_note(&mut vm_state, BASE_ASSET, 80, &seller1, START_TIME + 1);
     let cash0_open = issue_note(&mut vm_state, QUOTE_ASSET, 8_000, &buyer0, START_TIME + 2);
@@ -526,10 +521,22 @@ fn pqc_distributed_7node_pinned_mtls_multislot_and_recovery_e2e() {
         reserve_note(&mut vm_state, &sec0_open, &seller0, 0, 100, START_TIME + 4);
     let (sec1_id, sec1_res_open) =
         reserve_note(&mut vm_state, &sec1_open, &seller1, 1, 80, START_TIME + 5);
-    let (cash0_id, cash0_res_open) =
-        reserve_note(&mut vm_state, &cash0_open, &buyer0, 2, 8_000, START_TIME + 6);
-    let (cash1_id, cash1_res_open) =
-        reserve_note(&mut vm_state, &cash1_open, &buyer1, 3, 6_000, START_TIME + 7);
+    let (cash0_id, cash0_res_open) = reserve_note(
+        &mut vm_state,
+        &cash0_open,
+        &buyer0,
+        2,
+        8_000,
+        START_TIME + 6,
+    );
+    let (cash1_id, cash1_res_open) = reserve_note(
+        &mut vm_state,
+        &cash1_open,
+        &buyer1,
+        3,
+        6_000,
+        START_TIME + 7,
+    );
 
     // 2. Construct agreed 2-slot OCLOB matching round + mTLS PKI.
     let (cluster, config, journal_path, tmp_dir) = dummy_cluster(&policy);
@@ -595,10 +602,26 @@ fn pqc_distributed_7node_pinned_mtls_multislot_and_recovery_e2e() {
     };
 
     // 3. Start pinned mTLS Producer server executing distributed 7-node PQ TCP mesh Fill proving.
-    let sec0_res = vm_state.research_pqc_notes.reservation(&sec0_id).unwrap().clone();
-    let sec1_res = vm_state.research_pqc_notes.reservation(&sec1_id).unwrap().clone();
-    let cash0_res = vm_state.research_pqc_notes.reservation(&cash0_id).unwrap().clone();
-    let cash1_res = vm_state.research_pqc_notes.reservation(&cash1_id).unwrap().clone();
+    let sec0_res = vm_state
+        .research_pqc_notes
+        .reservation(&sec0_id)
+        .unwrap()
+        .clone();
+    let sec1_res = vm_state
+        .research_pqc_notes
+        .reservation(&sec1_id)
+        .unwrap()
+        .clone();
+    let cash0_res = vm_state
+        .research_pqc_notes
+        .reservation(&cash0_id)
+        .unwrap()
+        .clone();
+    let cash1_res = vm_state
+        .research_pqc_notes
+        .reservation(&cash1_id)
+        .unwrap()
+        .clone();
     let sec0_shares = venue::deal_reservation(&sec0_res_open, &mut OsRng).unwrap();
     let sec1_shares = venue::deal_reservation(&sec1_res_open, &mut OsRng).unwrap();
     let cash0_shares = venue::deal_reservation(&cash0_res_open, &mut OsRng).unwrap();
@@ -616,14 +639,9 @@ fn pqc_distributed_7node_pinned_mtls_multislot_and_recovery_e2e() {
         let mut ml_seed = [0u8; 32];
         OsRng.fill_bytes(&mut ed_seed);
         OsRng.fill_bytes(&mut ml_seed);
-        PqcPeerIdentityFile::from_node_and_seeds(
-            idx,
-            &dist_node.venue_node,
-            &ed_seed,
-            &ml_seed,
-        )
-        .write_secure(&id_path)
-        .unwrap();
+        PqcPeerIdentityFile::from_node_and_seeds(idx, &dist_node.venue_node, &ed_seed, &ml_seed)
+            .write_secure(&id_path)
+            .unwrap();
         let (loaded_idx, loaded_node, loaded_signer) = PqcPeerIdentityFile::read_secure(&id_path)
             .unwrap()
             .into_node_and_signer()
@@ -695,7 +713,10 @@ fn pqc_distributed_7node_pinned_mtls_multislot_and_recovery_e2e() {
         fn current_canonical_root(&mut self) -> Result<[u8; 32], String> {
             Ok(self.state.root())
         }
-        fn approve_action(&mut self, action: &Action) -> Result<([u8; 32], QuorumApproval), String> {
+        fn approve_action(
+            &mut self,
+            action: &Action,
+        ) -> Result<([u8; 32], QuorumApproval), String> {
             let before = self.state.root();
             let stmt = action.approval_statement()?;
             let approval = self.authorizer.approve(stmt, before, &self.signers)?;
@@ -748,7 +769,10 @@ fn pqc_distributed_7node_pinned_mtls_multislot_and_recovery_e2e() {
         MAX_DEFMI_RPC_RESPONSE_BYTES,
     )
     .unwrap();
-    for (slot_idx, sec_r, cash_r) in [(0usize, &sec0_res, &cash0_res), (1usize, &sec1_res, &cash1_res)] {
+    for (slot_idx, sec_r, cash_r) in [
+        (0usize, &sec0_res, &cash0_res),
+        (1usize, &sec1_res, &cash1_res),
+    ] {
         coord_admin
             .call(
                 REGISTER_SLOT_RESERVATIONS_METHOD,
@@ -857,12 +881,13 @@ fn pqc_distributed_7node_pinned_mtls_multislot_and_recovery_e2e() {
         MAX_DEFMI_RPC_RESPONSE_BYTES,
     )
     .unwrap();
-    assert!(wrong_pin_rpc.call("defmivm.pqcNoteLedger", json!({})).is_err());
+    assert!(wrong_pin_rpc
+        .call("defmivm.pqcNoteLedger", json!({}))
+        .is_err());
 
     // 6. Drive NativeMarketRuntime over pinned mTLS for the 2-slot (> 8 MiB) round!
-    let journal = Arc::new(
-        MarketJournal::open(&journal_path, &[0x99; 32], &config, &cluster, true).unwrap(),
-    );
+    let journal =
+        Arc::new(MarketJournal::open(&journal_path, &[0x99; 32], &config, &cluster, true).unwrap());
     let identity = ClientIdentityConfig {
         version: 2,
         tls_certificate: pki.client_cert.clone(),
@@ -917,25 +942,37 @@ fn pqc_distributed_7node_pinned_mtls_multislot_and_recovery_e2e() {
     let mut tampered_exec = execution.clone();
     tampered_exec.result.slots[0].trade_price = 105;
     let market_id = canonical_market_id(&BASE_ASSET, &QUOTE_ASSET);
-    assert!(
-        reloaded
-            .verify_all(
-                &policy,
-                market_id,
-                plan.round_id,
-                public_output_sha256,
-                &[0, 1],
-                &tampered_exec,
-            )
-            .is_err()
-    );
+    assert!(reloaded
+        .verify_all(
+            &policy,
+            market_id,
+            plan.round_id,
+            public_output_sha256,
+            &[0, 1],
+            &tampered_exec,
+        )
+        .is_err());
 
     // Verify real on-chain DeFMI VM state advanced for both slots (+4 fill proceeds notes).
     {
         let vm = live_vm.lock().unwrap();
         assert_eq!(vm.research_pqc_notes.note_count(), 8);
-        assert_eq!(vm.research_pqc_notes.reservation(&sec0_id).unwrap().head.sequence, 1);
-        assert_eq!(vm.research_pqc_notes.reservation(&sec1_id).unwrap().head.sequence, 1);
+        assert_eq!(
+            vm.research_pqc_notes
+                .reservation(&sec0_id)
+                .unwrap()
+                .head
+                .sequence,
+            1
+        );
+        assert_eq!(
+            vm.research_pqc_notes
+                .reservation(&sec1_id)
+                .unwrap()
+                .head
+                .sequence,
+            1
+        );
         assert_eq!(vm.root(), settled_first.after_root);
     }
 
@@ -948,7 +985,14 @@ fn pqc_distributed_7node_pinned_mtls_multislot_and_recovery_e2e() {
     let mut recovery_config = config.clone();
     recovery_config.journal = recovery_path.clone();
     let recovery_journal = Arc::new(
-        MarketJournal::open(&recovery_path, &[0x99; 32], &recovery_config, &cluster, true).unwrap(),
+        MarketJournal::open(
+            &recovery_path,
+            &[0x99; 32],
+            &recovery_config,
+            &cluster,
+            true,
+        )
+        .unwrap(),
     );
     recovery_journal
         .save_pqc_settlement_bundle(

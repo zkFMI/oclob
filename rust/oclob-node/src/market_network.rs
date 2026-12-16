@@ -4,8 +4,8 @@ use crate::edge_client::EdgeAdmissionReceipt;
 use crate::market_journal::MarketJournal;
 use crate::native_lifecycle::{LifecycleCommand, NativeReleaseConfirmation};
 use crate::network::{
-    ClientIdentityConfig, ClusterPublicConfig, ServerTlsConfig, certificate_fingerprint,
-    client_tls_context,
+    certificate_fingerprint, client_tls_context, ClientIdentityConfig, ClusterPublicConfig,
+    ServerTlsConfig,
 };
 use oclob_core::application_crypto::{Signature, Signer, SigningKey, VerifyingKey};
 use oclob_edge::SealedReservationAuthority;
@@ -639,34 +639,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(serde_json::to_vec(&restored.input).unwrap(), first_wire);
-        assert!(
-            persist_market_dispatch(
-                &journal,
-                id,
-                &intent,
-                &cluster,
-                [18; 32],
-                &fixture_input.receipt,
-                &fixture_input.authority,
-            )
-            .is_err()
-        );
+        assert!(persist_market_dispatch(
+            &journal,
+            id,
+            &intent,
+            &cluster,
+            [18; 32],
+            &fixture_input.receipt,
+            &fixture_input.authority,
+        )
+        .is_err());
         let mut changed = serde_json::to_value(&fixture_input.authority).unwrap();
         changed["ciphertext"][0] =
             serde_json::json!(changed["ciphertext"][0].as_u64().unwrap() ^ 1);
         let changed = serde_json::from_value(changed).unwrap();
-        assert!(
-            persist_market_dispatch(
-                &journal,
-                id,
-                &intent,
-                &cluster,
-                endpoint,
-                &fixture_input.receipt,
-                &changed,
-            )
-            .is_err()
-        );
+        assert!(persist_market_dispatch(
+            &journal,
+            id,
+            &intent,
+            &cluster,
+            endpoint,
+            &fixture_input.receipt,
+            &changed,
+        )
+        .is_err());
         let saved: StoredMarketDispatch = journal.stage(id, "market-input").unwrap().unwrap();
         assert_eq!(serde_json::to_vec(&saved.input).unwrap(), first_wire);
     }

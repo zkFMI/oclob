@@ -14,12 +14,12 @@
 
 use crate::edge_client::AgreedRoundExecution;
 use crate::executor::RoundPlan;
-use crate::network::{ClientTlsConfig, certificate_fingerprint};
+use crate::network::{certificate_fingerprint, ClientTlsConfig};
 use crate::pqc_settlement::{PqcRoundSettlementBundle, PqcSlotSettlement};
 use defmi::avalanche::AvalancheRpcClient;
 use defmi_avalanche_vm::research_pqc_notes::{BEGIN_METHOD, CHUNK_METHOD, COMMIT_METHOD};
 use defmi_avalanche_vm::transaction::TransactionEnvelope;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -89,7 +89,11 @@ fn parse_https_endpoint(endpoint: &str) -> Result<(String, String, String), Stri
     if server_name.is_empty() {
         return Err("PQC TLS endpoint missing host".into());
     }
-    Ok((authority.to_owned(), server_name.to_owned(), path.to_owned()))
+    Ok((
+        authority.to_owned(),
+        server_name.to_owned(),
+        path.to_owned(),
+    ))
 }
 
 pub(crate) fn decode_http_body(header: &str, raw_body: &[u8]) -> Result<Vec<u8>, String> {
@@ -169,7 +173,9 @@ impl PinnedTlsJsonRpcClient {
         max_response_bytes: usize,
     ) -> Result<Self, String> {
         if expected_cert_sha256 == [0u8; 32] {
-            return Err("PQC TLS JSON-RPC client requires non-zero pinned certificate digest".into());
+            return Err(
+                "PQC TLS JSON-RPC client requires non-zero pinned certificate digest".into(),
+            );
         }
         if max_response_bytes == 0 || max_response_bytes > 64 * 1024 * 1024 {
             return Err("PQC TLS JSON-RPC response bound is out of range".into());
@@ -194,8 +200,12 @@ impl PinnedTlsJsonRpcClient {
             "params": params,
         }))
         .map_err(|e| e.to_string())?;
-        let tcp = TcpStream::connect(&self.authority)
-            .map_err(|e| format!("failed to connect to PQC TLS endpoint {}: {e}", self.authority))?;
+        let tcp = TcpStream::connect(&self.authority).map_err(|e| {
+            format!(
+                "failed to connect to PQC TLS endpoint {}: {e}",
+                self.authority
+            )
+        })?;
         tcp.set_read_timeout(Some(self.timeout))
             .and_then(|_| tcp.set_write_timeout(Some(self.timeout)))
             .map_err(|e| e.to_string())?;
@@ -210,7 +220,9 @@ impl PinnedTlsJsonRpcClient {
             .ok_or("PQC TLS server omitted its certificate")?;
         let peer_der = peer_cert.to_der().map_err(|e| e.to_string())?;
         if certificate_fingerprint(&peer_der) != self.expected_cert_sha256 {
-            return Err("PQC TLS server certificate fingerprint does not match pinned digest".into());
+            return Err(
+                "PQC TLS server certificate fingerprint does not match pinned digest".into(),
+            );
         }
         let request = format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -349,8 +361,15 @@ fn decode_hex_root(value: &Value, field: &str) -> Result<[u8; 32], String> {
         .map_err(|_| format!("DeFMI response {field} is not 32 bytes"))
 }
 
-fn decode_optional_hex_root(value: &serde_json::Map<String, Value>, field: &str) -> Result<Option<[u8; 32]>, String> {
-    let Some(hex_str) = value.get(field).and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+fn decode_optional_hex_root(
+    value: &serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<Option<[u8; 32]>, String> {
+    let Some(hex_str) = value
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
         return Ok(None);
     };
     let bytes = hex::decode(hex_str).map_err(|e| e.to_string())?;
@@ -507,83 +526,84 @@ pub fn submit_pqc_round_transactions(
     combined_stmt.update(output);
 
     for (idx, slot_tx) in bundle.slots.iter().enumerate() {
-        let (commit_tx_id, commit_status, begin_status, receipt_env) =
-            if let Some(existing_env) = query_verified_pqc_receipt(client, slot_tx)? {
-                let commit_env =
-                    TransactionEnvelope::new(COMMIT_METHOD, slot_tx.commit_params.clone())?;
-                let commit_tx_id = commit_env.id()?.to_string();
-                let commit_status = poll_pqc_tx_accepted(client, &commit_tx_id)?;
-                let begin_status = if idx == 0 {
+        let (commit_tx_id, commit_status, begin_status, receipt_env) = if let Some(existing_env) =
+            query_verified_pqc_receipt(client, slot_tx)?
+        {
+            let commit_env =
+                TransactionEnvelope::new(COMMIT_METHOD, slot_tx.commit_params.clone())?;
+            let commit_tx_id = commit_env.id()?.to_string();
+            let commit_status = poll_pqc_tx_accepted(client, &commit_tx_id)?;
+            let begin_status = if idx == 0 {
+                let begin_env =
+                    TransactionEnvelope::new(BEGIN_METHOD, slot_tx.begin_params.clone())?;
+                Some(poll_pqc_tx_accepted(client, &begin_env.id()?.to_string())?)
+            } else {
+                None
+            };
+            (commit_tx_id, commit_status, begin_status, existing_env)
+        } else {
+            let resume_from = query_pending_uploaded_chunks(
+                client,
+                &slot_tx.operation_id_hex,
+                slot_tx.chunk_params.len(),
+            )?;
+            let begin_status = if resume_from.is_some() {
+                if idx == 0 {
                     let begin_env =
                         TransactionEnvelope::new(BEGIN_METHOD, slot_tx.begin_params.clone())?;
                     Some(poll_pqc_tx_accepted(client, &begin_env.id()?.to_string())?)
                 } else {
                     None
-                };
-                (commit_tx_id, commit_status, begin_status, existing_env)
+                }
             } else {
-                let resume_from = query_pending_uploaded_chunks(
-                    client,
-                    &slot_tx.operation_id_hex,
-                    slot_tx.chunk_params.len(),
-                )?;
-                let begin_status = if resume_from.is_some() {
-                    if idx == 0 {
-                        let begin_env =
-                            TransactionEnvelope::new(BEGIN_METHOD, slot_tx.begin_params.clone())?;
-                        Some(poll_pqc_tx_accepted(client, &begin_env.id()?.to_string())?)
-                    } else {
-                        None
-                    }
-                } else {
-                    let begin_resp = client.call(BEGIN_METHOD, slot_tx.begin_params.clone())?;
-                    let begin_tx_id = begin_resp
-                        .get("txID")
-                        .and_then(Value::as_str)
-                        .ok_or("defmivm.issuePqcNoteBegin missing txID")?;
-                    Some(poll_pqc_tx_accepted(client, begin_tx_id)?)
-                };
-                let start_chunk = resume_from.unwrap_or(0);
-                for (chunk_idx, chunk) in slot_tx.chunk_params.iter().enumerate().skip(start_chunk)
-                {
-                    let chunk_resp = client.call(CHUNK_METHOD, chunk.clone())?;
-                    let chunk_tx_id = chunk_resp
-                        .get("txID")
-                        .and_then(Value::as_str)
-                        .ok_or("defmivm.issuePqcNoteProofChunk missing txID")?;
-                    poll_pqc_tx_accepted(client, chunk_tx_id).map_err(|e| {
+                let begin_resp = client.call(BEGIN_METHOD, slot_tx.begin_params.clone())?;
+                let begin_tx_id = begin_resp
+                    .get("txID")
+                    .and_then(Value::as_str)
+                    .ok_or("defmivm.issuePqcNoteBegin missing txID")?;
+                Some(poll_pqc_tx_accepted(client, begin_tx_id)?)
+            };
+            let start_chunk = resume_from.unwrap_or(0);
+            for (chunk_idx, chunk) in slot_tx.chunk_params.iter().enumerate().skip(start_chunk) {
+                let chunk_resp = client.call(CHUNK_METHOD, chunk.clone())?;
+                let chunk_tx_id = chunk_resp
+                    .get("txID")
+                    .and_then(Value::as_str)
+                    .ok_or("defmivm.issuePqcNoteProofChunk missing txID")?;
+                poll_pqc_tx_accepted(client, chunk_tx_id).map_err(|e| {
                         format!(
                             "pending PQC operation {} stalled at chunk {chunk_idx} (requires re-approval or defmivm.issuePqcNoteAbort): {e}",
                             slot_tx.operation_id_hex
                         )
                     })?;
-                }
-                let commit_resp = client.call(COMMIT_METHOD, slot_tx.commit_params.clone())?;
-                let commit_tx_id = commit_resp
-                    .get("txID")
-                    .and_then(Value::as_str)
-                    .ok_or("defmivm.issuePqcNoteCommit missing txID")?
-                    .to_owned();
-                let commit_status = poll_pqc_tx_accepted(client, &commit_tx_id).map_err(|e| {
+            }
+            let commit_resp = client.call(COMMIT_METHOD, slot_tx.commit_params.clone())?;
+            let commit_tx_id = commit_resp
+                .get("txID")
+                .and_then(Value::as_str)
+                .ok_or("defmivm.issuePqcNoteCommit missing txID")?
+                .to_owned();
+            let commit_status = poll_pqc_tx_accepted(client, &commit_tx_id).map_err(|e| {
                     format!(
                         "pending PQC operation {} commit failed (requires re-approval or defmivm.issuePqcNoteAbort): {e}",
                         slot_tx.operation_id_hex
                     )
                 })?;
-                let verified_env = query_verified_pqc_receipt(client, slot_tx)?.ok_or_else(|| {
-                    format!(
-                        "DeFMI PQC note commit did not produce a verified receipt for operation {}",
-                        slot_tx.operation_id_hex
-                    )
-                })?;
-                (commit_tx_id, commit_status, begin_status, verified_env)
-            };
+            let verified_env = query_verified_pqc_receipt(client, slot_tx)?.ok_or_else(|| {
+                format!(
+                    "DeFMI PQC note commit did not produce a verified receipt for operation {}",
+                    slot_tx.operation_id_hex
+                )
+            })?;
+            (commit_tx_id, commit_status, begin_status, verified_env)
+        };
 
         if idx == 0 {
             if let Some(bs) = &begin_status {
                 if let Ok(root) = decode_hex_root(bs, "beforeRoot") {
                     first_before_root = root;
-                } else if let Ok(root) = decode_hex_root(&slot_tx.begin_params, "expectedBeforeRoot")
+                } else if let Ok(root) =
+                    decode_hex_root(&slot_tx.begin_params, "expectedBeforeRoot")
                 {
                     first_before_root = root;
                 } else if let Some(root) = receipt_env.committed_before_root {

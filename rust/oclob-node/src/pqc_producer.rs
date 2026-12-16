@@ -14,25 +14,25 @@
 //!      and verifies the entire bundle with `PqcRoundSettlementBundle::verify_all(..., execution)`.
 
 pub use crate::pqc_rpc::{
-    AvalanchePqcDefmiRpc, MAX_DEFMI_RPC_RESPONSE_BYTES, MAX_PRODUCER_RESPONSE_BYTES,
-    PinnedTlsJsonRpcClient, PinnedTlsPqcSettlementProvider, PqcDefmiRpc, PqcSettledSummary,
-    PqcSettlementProvider, submit_pqc_round_transactions,
+    submit_pqc_round_transactions, AvalanchePqcDefmiRpc, PinnedTlsJsonRpcClient,
+    PinnedTlsPqcSettlementProvider, PqcDefmiRpc, PqcSettledSummary, PqcSettlementProvider,
+    MAX_DEFMI_RPC_RESPONSE_BYTES, MAX_PRODUCER_RESPONSE_BYTES,
 };
 
 use crate::edge_client::AgreedRoundExecution;
 use crate::executor::RoundPlan;
 use crate::pqc_settlement::{
-    PqcMatchSettlementProof, PqcRoundSettlementBundle, PqcSlotSettlement, canonical_market_id,
-    canonical_match_id,
+    canonical_market_id, canonical_match_id, PqcMatchSettlementProof, PqcRoundSettlementBundle,
+    PqcSlotSettlement,
 };
 use defmi::facility::QuorumApproval;
 use defmi::pqc_notes::venue::transport::{
-    NodeFillShares, PqMeshChannel, PqVenuePeer, draft_fill_node, prove_fill_node,
+    draft_fill_node, prove_fill_node, NodeFillShares, PqMeshChannel, PqVenuePeer,
 };
 use defmi::pqc_notes::venue::{self, Components, FillTerms};
 use defmi::pqc_notes::{Digest512, Reservation};
 use defmi_avalanche_vm::research_pqc_notes::{
-    Action, BasisRequest, PROOF_CHUNK_BYTES, ProofChunk, TransitionRequest,
+    Action, BasisRequest, ProofChunk, TransitionRequest, PROOF_CHUNK_BYTES,
 };
 use defmi_avalanche_vm::transaction::TransactionEnvelope;
 use rand_core::OsRng;
@@ -134,7 +134,9 @@ fn run_distributed_fill_mesh(
         || amount_shares.len() != parties
         || price_shares.len() != parties
     {
-        return Err(format!("distributed PQC fill requires exactly {parties} venue nodes"));
+        return Err(format!(
+            "distributed PQC fill requires exactly {parties} venue nodes"
+        ));
     }
 
     let listeners: Vec<TcpListener> = (0..parties)
@@ -154,13 +156,10 @@ fn run_distributed_fill_mesh(
 
     let session_id = mesh_session_id(fill_terms.operation_id, b"fill");
     let timeout = Duration::from_secs(120);
-    let reservations = [
-        fill_terms.securities.clone(),
-        fill_terms.cash.clone(),
-    ];
+    let reservations = [fill_terms.securities.clone(), fill_terms.cash.clone()];
 
-    let results: Vec<(defmi::pqc_notes::TransitionStatement, Vec<u8>)> =
-        std::thread::scope(|scope| {
+    let results: Vec<(defmi::pqc_notes::TransitionStatement, Vec<u8>)> = std::thread::scope(
+        |scope| {
             let handles = listeners
                 .into_iter()
                 .enumerate()
@@ -215,14 +214,17 @@ fn run_distributed_fill_mesh(
                         .map_err(|_| "distributed PQC venue node thread panicked".to_owned())?
                 })
                 .collect::<Result<Vec<_>, _>>()
-        })?;
+        },
+    )?;
 
     let (first_stmt, first_proof) = &results[0];
     if results
         .iter()
         .any(|(s, p)| s != first_stmt || p != first_proof)
     {
-        return Err("distributed 7-node PQC venue nodes disagreed on Fill statement or proof".into());
+        return Err(
+            "distributed 7-node PQC venue nodes disagreed on Fill statement or proof".into(),
+        );
     }
     Ok((first_stmt.clone(), first_proof.clone()))
 }
@@ -355,8 +357,7 @@ pub fn produce_pqc_round_settlement_bundle(
         for index in 0..chunk_count {
             let chunk = ProofChunk::from_proof(operation_id, &fill_proof, index as u32)?;
             let chunk_action = Action::Chunk(chunk);
-            let (chunk_before, chunk_approval) =
-                action_authorizer.approve_action(&chunk_action)?;
+            let (chunk_before, chunk_approval) = action_authorizer.approve_action(&chunk_action)?;
             chunk_params.push(encode_action_params(
                 &chunk_action,
                 &chunk_approval,

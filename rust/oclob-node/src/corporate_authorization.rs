@@ -6,19 +6,19 @@ use crate::corporate::{
 };
 use crate::network::ClientIdentityConfig;
 use curve25519_dalek::scalar::Scalar;
-use oclob_core::application_crypto::SigningKey;
-use oclob_core::{SecretOrder, Side};
-use oclob_dekyx::{AnonymousPresentation, DemoEligibilityWallet};
-use oclob_settlement::pretrade::{select_funding_ring, CorporateFunding, PrivateReserveRequest};
 use defmi::application_reservation::{ApplicationReserveMandate, ApplicationReserveScope};
 use defmi::avalanche::{AvalancheClient, AvalancheNoteBridge};
 use defmi::facility::QuorumAuthorizer;
 use defmi::notes::Wallet;
-use zkfmi_zk::pedersen::Pedersen;
-use zkpi::handles::{Handle, Identity};
+use oclob_core::application_crypto::SigningKey;
+use oclob_core::{SecretOrder, Side};
+use oclob_dekyx::{AnonymousPresentation, DemoEligibilityWallet};
+use oclob_settlement::pretrade::{select_funding_ring, CorporateFunding, PrivateReserveRequest};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zkfmi_zk::pedersen::Pedersen;
+use zkpi::handles::{Handle, Identity};
 use zkpi_defmi_sdk::application::oclob_manifest_v1;
 use zkpi_defmi_sdk::reservation::order_authorization_commitment;
 

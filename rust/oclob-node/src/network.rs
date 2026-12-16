@@ -8,7 +8,9 @@ use crate::executor::{NodeExecutionReceipt, PartyExecutor, RoundPlan};
 use crate::{NodeShareStore, NodeStoreStatus, PrivateStateFinality};
 use oclob_core::application_crypto::{Signature, Signer, SigningKey, VerifyingKey};
 use oclob_core::{Digest32, OrderCommitment};
-use oclob_edge::{CapabilityKeyShare, EdgeOrderManifest, SealedCapabilityKeyShare, SealedPartyShare};
+use oclob_edge::{
+    CapabilityKeyShare, EdgeOrderManifest, SealedCapabilityKeyShare, SealedPartyShare,
+};
 use oclob_ordering::OrderCertificate;
 use oclob_ordering::{vote_digest, CommitteePolicy, OrderVote};
 use openssl::pkey::{PKey, Private};
@@ -1660,7 +1662,9 @@ impl NetworkError {
 mod tests {
     use super::*;
     use oclob_core::application_crypto::SigningKey;
-    use oclob_core::{MpcBatchResult, MpcSlotResult, SecretOrder, Side, TimeInForce, MAX_MATCH_SLOTS};
+    use oclob_core::{
+        MpcBatchResult, MpcSlotResult, SecretOrder, Side, TimeInForce, MAX_MATCH_SLOTS,
+    };
     use oclob_edge::{EdgeOrderBundle, NodeDecryptionKey, NodeEncryptionKey, MPC_PARTIES};
     use oclob_mpc::public_output_digest;
     use oclob_ordering::OrderingCommittee;
@@ -1895,7 +1899,9 @@ mod tests {
     #[test]
     fn market_transport_pins_peer_enforces_participant_and_saves_before_ack() {
         use crate::market_journal::MarketJournal;
-        use crate::market_network::{receive_connection, submit, MarketEndpoint, MarketServiceConfig};
+        use crate::market_network::{
+            receive_connection, submit, MarketEndpoint, MarketServiceConfig,
+        };
         let files = tls_files();
         let (cluster, input, _) = crate::market_tests::fixture();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

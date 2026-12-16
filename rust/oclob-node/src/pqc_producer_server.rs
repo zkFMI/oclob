@@ -6,13 +6,13 @@
 //! - Bounded HTTP header (16 KiB) and request body (4 MiB) reads.
 //! - Strict HTTP/1.1 `Content-Length` / chunked decoding with no trailing data.
 
-use crate::network::{ServerTlsConfig, certificate_fingerprint};
+use crate::network::{certificate_fingerprint, ServerTlsConfig};
 use crate::pqc_rpc::decode_http_body;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -75,9 +75,7 @@ impl PinnedTlsJsonRpcServer {
             return Err("pinned TLS JSON-RPC server requires non-zero client cert digest".into());
         }
         let listener = TcpListener::bind(bind_addr).map_err(|e| e.to_string())?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| e.to_string())?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let address = listener.local_addr().map_err(|e| e.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);

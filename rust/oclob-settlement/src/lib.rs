@@ -445,8 +445,13 @@ pub struct CollaborativeCanonicalAdmissionBatch<'a, O: SettlementOrderView + ?Si
 }
 
 impl PreparedCanonicalTransition {
-    pub fn optimistic_reference(&self) -> Option<&defmi::application_settlement::OptimisticSettlementReference> {
-        match self { Self::Reservation(v)=>v.optimistic.as_ref(), Self::Settlement(v)=>v.optimistic.as_ref() }
+    pub fn optimistic_reference(
+        &self,
+    ) -> Option<&defmi::application_settlement::OptimisticSettlementReference> {
+        match self {
+            Self::Reservation(v) => v.optimistic.as_ref(),
+            Self::Settlement(v) => v.optimistic.as_ref(),
+        }
     }
     pub fn market_id(&self) -> &str {
         match self {
@@ -1630,10 +1635,7 @@ impl SettlementEngine {
             b"OCLOB:DEFMI:RESERVATION-PROOF:v1",
             &[
                 transition_digest.as_slice(),
-                transition
-                    .statement()
-                    .eligibility_proof_digest
-                    .as_slice(),
+                transition.statement().eligibility_proof_digest.as_slice(),
                 range_proof_digest.as_slice(),
             ]
             .concat(),
@@ -1983,10 +1985,7 @@ impl SettlementEngine {
             &[
                 transition_digest.as_slice(),
                 certificate.digest().as_slice(),
-                transition
-                    .statement()
-                    .eligibility_proof_digest
-                    .as_slice(),
+                transition.statement().eligibility_proof_digest.as_slice(),
                 reservation_range_digest.as_slice(),
             ]
             .concat(),
@@ -2118,10 +2117,7 @@ impl SettlementEngine {
             &[
                 transition_digest.as_slice(),
                 certificate.digest().as_slice(),
-                transition
-                    .statement()
-                    .eligibility_proof_digest
-                    .as_slice(),
+                transition.statement().eligibility_proof_digest.as_slice(),
                 reservation_range_digest.as_slice(),
             ]
             .concat(),

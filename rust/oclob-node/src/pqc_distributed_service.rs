@@ -19,25 +19,25 @@ use crate::edge_client::AgreedRoundExecution;
 use crate::executor::RoundPlan;
 use crate::network::{ClientTlsConfig, ServerTlsConfig};
 use crate::pqc_producer::{
-    PqcActionAuthorizer, canonical_pqc_operation_id, encode_action_params, mesh_session_id,
+    canonical_pqc_operation_id, encode_action_params, mesh_session_id, PqcActionAuthorizer,
 };
 use crate::pqc_producer_server::PinnedTlsJsonRpcServer;
-use crate::pqc_rpc::{MAX_PRODUCER_RESPONSE_BYTES, PinnedTlsJsonRpcClient};
+use crate::pqc_rpc::{PinnedTlsJsonRpcClient, MAX_PRODUCER_RESPONSE_BYTES};
 use crate::pqc_settlement::{
-    PqcMatchSettlementProof, PqcRoundSettlementBundle, PqcSlotSettlement, canonical_market_id,
-    canonical_match_id,
+    canonical_market_id, canonical_match_id, PqcMatchSettlementProof, PqcRoundSettlementBundle,
+    PqcSlotSettlement,
 };
 use defmi::pqc_notes::venue::transport::{
-    NodeFillShares, PqMeshChannel, PqVenuePeer, draft_fill_node, prove_fill_node,
+    draft_fill_node, prove_fill_node, NodeFillShares, PqMeshChannel, PqVenuePeer,
 };
 use defmi::pqc_notes::venue::{self, FillTerms};
 use defmi::pqc_notes::{Digest512, Reservation, TransitionStatement};
 use defmi_avalanche_vm::research_pqc_notes::{
-    Action, BasisRequest, PROOF_CHUNK_BYTES, ProofChunk, TransitionRequest,
+    Action, BasisRequest, ProofChunk, TransitionRequest, PROOF_CHUNK_BYTES,
 };
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -73,8 +73,7 @@ fn check_private_file_permissions(path: &Path) -> Result<(), String> {
 }
 
 fn parse_hex_exact<const N: usize>(value: &str, label: &str) -> Result<[u8; N], String> {
-    let bytes = hex::decode(value.trim())
-        .map_err(|e| format!("invalid hex for {label}: {e}"))?;
+    let bytes = hex::decode(value.trim()).map_err(|e| format!("invalid hex for {label}: {e}"))?;
     bytes
         .try_into()
         .map_err(|_| format!("{label} must be exactly {N} bytes"))
@@ -149,8 +148,10 @@ impl PqcPeerIdentityFile {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let node = venue::Node::from_common_keys(keys)?;
-        let ed_seed = parse_hex_exact::<32>(&self.transport_ed25519_seed_hex, "transportEd25519SeedHex")?;
-        let ml_seed = parse_hex_exact::<32>(&self.transport_mldsa65_seed_hex, "transportMldsa65SeedHex")?;
+        let ed_seed =
+            parse_hex_exact::<32>(&self.transport_ed25519_seed_hex, "transportEd25519SeedHex")?;
+        let ml_seed =
+            parse_hex_exact::<32>(&self.transport_mldsa65_seed_hex, "transportMldsa65SeedHex")?;
         let signer = HybridSigner::new(
             Ed25519Signer::from_seed(&ed_seed),
             MlDsa65Signer::from_seed(&ml_seed),
@@ -169,8 +170,7 @@ struct NodeShareDirectory {
 impl NodeShareDirectory {
     fn open(dir: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-            .map_err(|e| e.to_string())?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
         let mut shares = BTreeMap::new();
         for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
@@ -302,8 +302,10 @@ impl PqcVenuePeerService {
                         .get("reservationIdHex")
                         .and_then(Value::as_str)
                         .ok_or("missing reservationIdHex")?;
-                    let res_id =
-                        Digest512::from_bytes(parse_hex_exact::<64>(res_id_hex, "reservationIdHex")?);
+                    let res_id = Digest512::from_bytes(parse_hex_exact::<64>(
+                        res_id_hex,
+                        "reservationIdHex",
+                    )?);
                     let share: Vec<u64> = serde_json::from_value(
                         params.get("share").cloned().ok_or("missing share")?,
                     )
@@ -557,7 +559,10 @@ impl DistributedPqcProducerCoordinator {
                     )
                     .map_err(|e| e.to_string())?;
                     let cash: Reservation = serde_json::from_value(
-                        params.get("cash").cloned().ok_or("missing cash reservation")?,
+                        params
+                            .get("cash")
+                            .cloned()
+                            .ok_or("missing cash reservation")?,
                     )
                     .map_err(|e| e.to_string())?;
                     slot_reservations
@@ -571,9 +576,9 @@ impl DistributedPqcProducerCoordinator {
                         params.get("policy").cloned().ok_or("missing policy")?,
                     )
                     .map_err(|e| e.to_string())?;
-                    expected_policy
-                        .require_same(&req_policy)
-                        .map_err(|_| "PQC producer request deployment policy mismatch".to_owned())?;
+                    expected_policy.require_same(&req_policy).map_err(|_| {
+                        "PQC producer request deployment policy mismatch".to_owned()
+                    })?;
                     let req_base = parse_hex_exact::<32>(
                         params
                             .get("baseAsset")
@@ -591,10 +596,9 @@ impl DistributedPqcProducerCoordinator {
                     if req_base != base_asset || req_quote != quote_asset {
                         return Err("PQC producer request asset pair mismatch".into());
                     }
-                    let plan: RoundPlan = serde_json::from_value(
-                        params.get("plan").cloned().ok_or("missing plan")?,
-                    )
-                    .map_err(|e| e.to_string())?;
+                    let plan: RoundPlan =
+                        serde_json::from_value(params.get("plan").cloned().ok_or("missing plan")?)
+                            .map_err(|e| e.to_string())?;
                     let execution: AgreedRoundExecution = serde_json::from_value(
                         params
                             .get("execution")
@@ -632,7 +636,9 @@ impl DistributedPqcProducerCoordinator {
                     )?;
                     serde_json::to_value(&bundle).map_err(|e| e.to_string())
                 }
-                other => Err(format!("unsupported PQC producer coordinator method {other}")),
+                other => Err(format!(
+                    "unsupported PQC producer coordinator method {other}"
+                )),
             },
         )?;
 
@@ -782,7 +788,9 @@ fn produce_via_remote_peers(
             .iter()
             .any(|(s, p)| s != first_stmt || p != first_proof)
         {
-            return Err("remote 7-node PQC venue peers disagreed on Fill statement or proof".into());
+            return Err(
+                "remote 7-node PQC venue peers disagreed on Fill statement or proof".into(),
+            );
         }
         let fill_statement = first_stmt.clone();
         let fill_proof = first_proof.clone();

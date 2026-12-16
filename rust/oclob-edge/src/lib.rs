@@ -14,8 +14,6 @@ use curve25519_dalek::scalar::Scalar;
 use oclob_core::application_crypto::{Signature, Signer, SigningKey, VerifyingKey};
 use oclob_core::{Digest32, OrderCommitment, SecretOrder, TimeInForce};
 use openssl::symm::{Cipher, Crypter, Mode};
-use zkfmi_zk::pedersen::Pedersen;
-use zkpi::handles::Handle;
 use rand_core::{CryptoRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -27,6 +25,8 @@ use zeroize::Zeroizing;
 use zkfmi_crypto::hybrid::kem::{HybridKemEncapsulator, HybridKemKey};
 use zkfmi_crypto::suite::{Suite, SuiteId, ML_KEM_768_EK_BYTES};
 use zkfmi_crypto::traits::{KemDecapsulator, KemEncapsulator};
+use zkfmi_zk::pedersen::Pedersen;
+use zkpi::handles::Handle;
 use zkpi_defmi_sdk::admission::ReservationAdmission;
 use zkpi_defmi_sdk::application::oclob_manifest_v1;
 use zkpi_defmi_sdk::reservation::ReservationPermit;
@@ -1881,7 +1881,12 @@ fn seal_settlement_clear<R: RngCore + CryptoRng>(
         nonce,
         ciphertext: Vec::new(),
     };
-    envelope.ciphertext = encrypt(&key.key, &nonce, &clear, &settlement_envelope_aad(&envelope))?;
+    envelope.ciphertext = encrypt(
+        &key.key,
+        &nonce,
+        &clear,
+        &settlement_envelope_aad(&envelope),
+    )?;
     clear.fill(0);
     Ok(envelope)
 }

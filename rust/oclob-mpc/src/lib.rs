@@ -79,8 +79,7 @@ const ROUND_TIMEOUT: Duration = Duration::from_secs(300);
 pub const ROUND_END_MARKER: &str = "OCLOB_ROUND_END";
 
 /// The one body line the resident form leaves out (see `matching_service_program`).
-const PERSISTENCE_WRITE: &str =
-    "sint.write_to_file(private_book_wires + settlement_proof_wires)";
+const PERSISTENCE_WRITE: &str = "sint.write_to_file(private_book_wires + settlement_proof_wires)";
 
 impl MpcRunner {
     pub fn compile(root: impl AsRef<Path>) -> Result<Self, MpcError> {
@@ -356,7 +355,9 @@ impl ServiceMesh {
         timeout: Duration,
     ) -> Result<Vec<String>, MpcError> {
         if party_files.len() != MPC_PARTIES {
-            return Err(MpcError::Input("one input file per party is required".into()));
+            return Err(MpcError::Input(
+                "one input file per party is required".into(),
+            ));
         }
         // Party 0 carries the control word (1 = serve another round) in the
         // same batch as its shares; the compiler merges all inputs of the

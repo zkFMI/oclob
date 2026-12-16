@@ -5,10 +5,10 @@ use crate::executor::RoundPlan;
 use crate::market_network::{MarketIngress, MarketLifecycleIngress, MarketServiceConfig};
 use crate::network::ClusterPublicConfig;
 use defmi::application_settlement::ApplicationReleaseReason;
-use oclob_core::OrderCommitment;
 use oclob_core::application_crypto::VerifyingKey;
+use oclob_core::OrderCommitment;
 use oclob_ordering::{CommitteePolicy, OrderCertificate};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -194,7 +194,14 @@ impl MarketJournal {
         execution: &crate::edge_client::AgreedRoundExecution,
         at: u64,
     ) -> Result<crate::pqc_settlement::PqcRoundSettlementBundle, String> {
-        bundle.verify_all(expected_policy, market_id, round_id, output, slots, execution)?;
+        bundle.verify_all(
+            expected_policy,
+            market_id,
+            round_id,
+            output,
+            slots,
+            execution,
+        )?;
         let bundle_digest = bundle.canonical_digest_hex()?;
         let mut slot_indices = Vec::with_capacity(bundle.slots.len());
         for entry in &bundle.slots {
@@ -253,8 +260,10 @@ impl MarketJournal {
             }
             let mut chunk_params = Vec::with_capacity(header.chunk_count);
             for idx in 0..header.chunk_count {
-                let chunk_key =
-                    format!("pqc-settlement-chunk:{}:{slot}:{idx}", manifest.bundle_digest);
+                let chunk_key = format!(
+                    "pqc-settlement-chunk:{}:{slot}:{idx}",
+                    manifest.bundle_digest
+                );
                 let chunk: serde_json::Value = self
                     .get(&chunk_key)?
                     .ok_or_else(|| format!("missing durable PQC settlement chunk {chunk_key}"))?;

@@ -1,5 +1,5 @@
-use oclob_settlement::native::native_batch_binding;
 use defmi::application_reservation::ApplicationReserveScope;
+use oclob_settlement::native::native_batch_binding;
 
 fn scope() -> ApplicationReserveScope {
     ApplicationReserveScope {

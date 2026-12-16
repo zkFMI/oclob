@@ -1,18 +1,18 @@
 //! Unit-level real-cryptography checks; live chain evidence is a separate gate.
 use curve25519_dalek::scalar::Scalar;
-use oclob_core::application_crypto::SigningKey;
-use oclob_dekyx::deterministic_demo_environment;
-use oclob_settlement::pretrade::{select_funding_ring, CorporateFunding, PrivateReserveRequest};
 use defmi::application_reservation::ApplicationReserveMandate;
 use defmi::application_reservation::ApplicationReserveScope;
 use defmi::avalanche::CanonicalCreditFacility;
 use defmi::facility::{CreditFacilitySnapshot, CreditFacilityStatus};
 use defmi::note_chain::NoteOutput;
 use defmi::notes::{decode_spend_proof, NoteLedger, Wallet};
-use zkfmi_zk::pedersen::Pedersen;
+use oclob_core::application_crypto::SigningKey;
+use oclob_dekyx::deterministic_demo_environment;
+use oclob_settlement::pretrade::{select_funding_ring, CorporateFunding, PrivateReserveRequest};
 use rand::rngs::{OsRng, StdRng};
 use rand::SeedableRng;
 use std::collections::BTreeSet;
+use zkfmi_zk::pedersen::Pedersen;
 use zkpi_defmi_sdk::application::oclob_manifest_v1;
 use zkpi_defmi_sdk::reservation::order_authorization_commitment;
 

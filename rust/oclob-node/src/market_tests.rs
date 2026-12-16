@@ -7,7 +7,9 @@ use crate::network::{ClusterNodePublic, ClusterPublicConfig, NodeAdmissionReceip
 use curve25519_dalek::scalar::Scalar;
 use oclob_core::application_crypto::SigningKey;
 use oclob_core::{SecretOrder, Side, TimeInForce};
-use oclob_edge::{ClaimAuthorizationEndpoint, EdgeOrderBundle, NodeDecryptionKey, NodeEncryptionKey};
+use oclob_edge::{
+    ClaimAuthorizationEndpoint, EdgeOrderBundle, NodeDecryptionKey, NodeEncryptionKey,
+};
 use std::fs;
 use std::path::PathBuf;
 use zkfmi_zk::pedersen::Pedersen;

@@ -8,3 +8,5 @@
 /oclob_demo/react-flow/.test-build/
 .DS_Store
 .codex/
+.cache/
+.claude/

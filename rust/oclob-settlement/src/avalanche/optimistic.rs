@@ -168,16 +168,19 @@ impl<'a> OptimisticAvalancheGateway<'a> {
             });
         }
         let order = SettlementOrder {
-                operation_id: prepared.operation_id(),
-                nullifier: prepared.nullifier(),
-                deadline: prepared.deadline(),
-                payment_instruction_digest: prepared.payment_instruction_digest(),
-                proof_digest: prepared.proof_digest(),
-                market_statement_digest: prepared.transition_digest(),
-                legs,
+            operation_id: prepared.operation_id(),
+            nullifier: prepared.nullifier(),
+            deadline: prepared.deadline(),
+            payment_instruction_digest: prepared.payment_instruction_digest(),
+            proof_digest: prepared.proof_digest(),
+            market_statement_digest: prepared.transition_digest(),
+            legs,
         };
         let (statement, accepted) = if let Some(reference) = reference {
-            let settlement = OptimisticAccountSettlement {order:order.clone(), reference:reference.clone()};
+            let settlement = OptimisticAccountSettlement {
+                order: order.clone(),
+                reference: reference.clone(),
+            };
             let statement = settlement.statement()?;
             let approval = self.approval(statement, root)?;
             (statement, client.settle_accounts(&settlement, &approval)?)
@@ -185,7 +188,10 @@ impl<'a> OptimisticAvalancheGateway<'a> {
             let statement = order.statement()?;
             let approval = self.approval(statement, root)?;
             let tx = self.clients[0].issue_settlement(&order, &approval, root)?;
-            (statement, self.clients[0].wait_accepted(&tx, Duration::MAX, ROOT_POLL_INTERVAL)?)
+            (
+                statement,
+                self.clients[0].wait_accepted(&tx, Duration::MAX, ROOT_POLL_INTERVAL)?,
+            )
         };
         if accepted.statement != statement || accepted.before_root != root {
             return Err("native settlement accepted another statement or parent".into());

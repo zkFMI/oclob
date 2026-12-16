@@ -4,11 +4,11 @@ use oclob_core::application_crypto::SigningKey;
 use oclob_core::{Digest32, SecretOrder, Side, TimeInForce};
 use oclob_dekyx::deterministic_demo_environment;
 use oclob_edge::{
-    EdgeOrderBundle, MPC_PARTIES, NodeEncryptionKey, SealedSettlementCapability,
-    settlement_capability_commitment,
+    settlement_capability_commitment, EdgeOrderBundle, NodeEncryptionKey,
+    SealedSettlementCapability, MPC_PARTIES,
 };
 use oclob_node::corporate::{
-    CorporateNativeConfig, PreparedCorporateReserve, prepare_reservation_from_note,
+    prepare_reservation_from_note, CorporateNativeConfig, PreparedCorporateReserve,
 };
 use oclob_node::corporate_journal::{
     NativeCorporateJournal, StoredCorporateDelivery, StoredCorporateIntent,
@@ -16,7 +16,7 @@ use oclob_node::corporate_journal::{
 use oclob_node::edge_client::{EdgeAdmissionReceipt, EdgeDistributor};
 use oclob_node::market_network::MarketServiceConfig;
 use oclob_node::network::{
-    ClientIdentityConfig, ClusterPublicConfig, client_tls_context, load_secret_32,
+    client_tls_context, load_secret_32, ClientIdentityConfig, ClusterPublicConfig,
 };
 use rand::RngCore;
 use serde::de::DeserializeOwned;

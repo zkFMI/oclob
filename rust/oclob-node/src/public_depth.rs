@@ -5,7 +5,7 @@ use crate::edge_client::AgreedRoundExecution;
 use crate::executor::RoundPlan;
 use crate::network::{ClusterPublicConfig, NodePrivateStateReceipt};
 use oclob_core::application_crypto::{Signature, Signer, SigningKey, VerifyingKey};
-use oclob_core::{Digest32, MpcBatchResult, MpcPriceLevel, validate_public_levels};
+use oclob_core::{validate_public_levels, Digest32, MpcBatchResult, MpcPriceLevel};
 use oclob_mpc::{matching_program, public_depth_digest, public_output_digest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

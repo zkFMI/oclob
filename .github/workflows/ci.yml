@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+      - uses: Swatinem/rust-cache@v2
+      - name: Check lockfile and metadata
+        run: cargo metadata --locked --format-version 1 > /dev/null
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Run unit and integration tests (offline; excludes live MP-SPDZ binary/Docker tests)
+        run: cargo test --workspace --exclude oclob-service --release --locked -- --skip real_mpc_prioritizes_secret_prices_then_original_time_in_both_directions

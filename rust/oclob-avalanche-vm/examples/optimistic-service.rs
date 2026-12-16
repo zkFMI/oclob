@@ -97,9 +97,11 @@ fn main() -> Result<(), String> {
     };
     let approval = approve(asset.statement()?)?;
     let tx = rpc.issue_asset(&asset, &approval, approval.before_root)?;
-    bootstrap_receipts.push(observe(
-        rpc.wait_accepted(&tx, Duration::MAX, Duration::from_millis(100))?,
-    )?);
+    bootstrap_receipts.push(observe(rpc.wait_accepted(
+        &tx,
+        Duration::MAX,
+        Duration::from_millis(100),
+    )?)?);
     let admission_key = SigningKey::generate(&mut OsRng);
     let private = output.join("node-private");
     fs::create_dir_all(&private).map_err(err)?;
@@ -137,9 +139,11 @@ fn main() -> Result<(), String> {
         };
         let approval = approve(opening.statement()?)?;
         let tx = rpc.issue_account(&opening, &approval, approval.before_root)?;
-        bootstrap_receipts.push(observe(
-            rpc.wait_accepted(&tx, Duration::MAX, Duration::from_millis(100))?,
-        )?);
+        bootstrap_receipts.push(observe(rpc.wait_accepted(
+            &tx,
+            Duration::MAX,
+            Duration::from_millis(100),
+        )?)?);
         let transfer = BondTransfer {
             owner: identity,
             asset: asset.asset_id,

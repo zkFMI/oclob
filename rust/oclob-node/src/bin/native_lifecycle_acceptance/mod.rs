@@ -3,8 +3,8 @@ use super::*;
 use defmi::application_settlement::ApplicationNoteRelease;
 use oclob_node::market_network::MarketLifecycleIngress;
 use oclob_node::native_lifecycle::{
-    LifecycleCommand, LifecycleFinality, NativeReleaseConfirmation, NativeReleaseRequest,
-    certify_native_release, order_lifecycle,
+    certify_native_release, order_lifecycle, LifecycleCommand, LifecycleFinality,
+    NativeReleaseConfirmation, NativeReleaseRequest,
 };
 use oclob_ordering::OrderCertificate;
 

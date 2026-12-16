@@ -10,10 +10,10 @@ use defmi::claim_redemption::redeem_claim;
 use defmi::facility::QuorumAuthorizer;
 use defmi::note_chain::{NoteClaimKind, NoteOutput};
 use defmi::notes::Wallet;
-use zkfmi_zk::pedersen::Pedersen;
-use zkpi::handles::Identity;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use zkfmi_zk::pedersen::Pedersen;
+use zkpi::handles::Identity;
 
 /// Corporate-only result. Do not serialize/log the private witness. The
 /// canonical note IDs can be used privately to select the next funding input.

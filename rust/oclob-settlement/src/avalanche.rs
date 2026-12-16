@@ -285,12 +285,12 @@ fn finality(error: String) -> SettlementError {
 mod tests {
     use super::*;
     use crate::SettlementEngine;
+    use defmi::facility::QuorumAuthorizer;
     use oclob_core::{OrderCommitment, PublicFill, SecretOrder, Side, TimeInForce};
     use oclob_ordering::OrderingCommittee;
     use oclob_proofs::{
         public_fills_digest, TransitionProof, TransitionStatement, VerifiedTransitionProof,
     };
-    use defmi::facility::QuorumAuthorizer;
     use rand::rngs::OsRng;
     use std::fs;
 
