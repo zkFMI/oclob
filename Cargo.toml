@@ -21,7 +21,7 @@ license = "MIT"
 rust-version = "1.89"
 
 [workspace.dependencies]
-defmi-avalanche-vm = { git = "https://github.com/zkFMI/defmi.git", rev = "347d0eb75cf0dfb14a0eecc062464261805cff6e", features = ["pqc-notes"] }
+defmi-avalanche-vm = { git = "https://github.com/zkFMI/defmi.git", rev = "f3732dda30743bfca621951cf9f252e5890e3e3d", features = ["pqc-notes"] }
 zkfmi-crypto = { git = "https://github.com/zkFMI/zkfmi-crypto.git", rev = "50194719bfce5456e241a4818ecfaeedac10791e" }
 zkfmi-measure = { git = "https://github.com/zkFMI/zkpi.git", rev = "12d95d0af285701d3154c23bdd55a291488e259e" }
 qomm-audit = { git = "https://github.com/zkFMI/zkpi.git", rev = "12d95d0af285701d3154c23bdd55a291488e259e" }
@@ -57,12 +57,12 @@ oclob-service = { path = "rust/oclob-service" }
 # Update these revisions only together with the protocol compatibility tests.
 dekyx-core = { git = "https://github.com/zkFMI/dekyx.git", rev = "2d28450e904fe95f1d047e2d1872f6a06cf6df5e" }
 qomm-mpc = { git = "https://github.com/zkFMI/zkpi.git", rev = "12d95d0af285701d3154c23bdd55a291488e259e" }
-defmi = { git = "https://github.com/zkFMI/defmi.git", rev = "347d0eb75cf0dfb14a0eecc062464261805cff6e" }
+defmi = { git = "https://github.com/zkFMI/defmi.git", rev = "f3732dda30743bfca621951cf9f252e5890e3e3d" }
 zkpi-proofs = { git = "https://github.com/zkFMI/zkpi.git", rev = "12d95d0af285701d3154c23bdd55a291488e259e" }
 zkpi-committee = { git = "https://github.com/zkFMI/zkpi.git", rev = "12d95d0af285701d3154c23bdd55a291488e259e" }
 zkfmi-zk = { git = "https://github.com/zkFMI/zkpi.git", rev = "12d95d0af285701d3154c23bdd55a291488e259e" }
 zkpi = { git = "https://github.com/zkFMI/zkpi.git", rev = "12d95d0af285701d3154c23bdd55a291488e259e" }
-zkpi-defmi-sdk = { git = "https://github.com/zkFMI/defmi.git", rev = "347d0eb75cf0dfb14a0eecc062464261805cff6e" }
+zkpi-defmi-sdk = { git = "https://github.com/zkFMI/defmi.git", rev = "f3732dda30743bfca621951cf9f252e5890e3e3d" }
 
 [profile.release]
 lto = "thin"
